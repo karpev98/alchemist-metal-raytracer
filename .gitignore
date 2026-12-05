@@ -1,0 +1,31 @@
+# macOS metadata
+.DS_Store
+**/.DS_Store
+
+# CMake & build artifacts
+build/
+cmake-build-*/
+
+# Python cache
+__pycache__/
+*.py[cod]
+
+# Raw PPM outputs
+*.ppm
+
+# Ignore intermediate renders except curated showcase & comparison figures
+renders/*
+!renders/hero_1920x1080.png
+!renders/comp_stochastic_4_vs_256.png
+!renders/comp_stochastic_crop_4_vs_256.png
+!renders/comp_sanity_off_vs_flat.png
+!renders/sanity_normal_bump.png
+!renders/comp_normal_detail.png
+!renders/comp_env.png
+!renders/comp_glossy.png
+!renders/comp_caustic.png
+!renders/comp_media.png
+!renders/comp_perlin.png
+!renders/comp_restir_1spp_naive_vs_full.png
+!renders/metalfx_hero_1080p.png
+!renders/game_collision_fix_720p.png

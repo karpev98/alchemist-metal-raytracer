@@ -1,0 +1,170 @@
+# Alchemist's Study Table — C++17 CPU Raytracer, Apple Metal ReSTIR/MetalFX Engine & Interactive 3D Physics Game
+
+A hybrid physically based **C++17 CPU path/photon tracer** (`raytracer`) and **Apple Silicon Metal hardware raytracer** (`raytracer_gpu`) paired with an interactive real-time ray-traced 3D physics mini-game (*Alchemist's Sanctum Trial*).
+
+![Hero Showcase — The Alchemist's Study Table (1920x1080)](renders/hero_1920x1080.png)
+
+---
+
+## Architecture Overview
+
+### 1. `raytracer` — Multithreaded C++17 CPU Path & Photon Tracer
+- **SIMD SAH BVH & Two-Level Acceleration (`code/BVH.h`, `code/Mesh.h`)**: Leaf-ordered Möller–Trumbore `TriAccel` primitives with inline SIMD 8-wide (or 4-wide NEON) SAH BVH traversal for meshes and top-level scene instances, plus `intersectAny` shadow early-exit.
+- **Photon-Mapped Floor Caustics (`code/PhotonMap.h`)**: Pre-baked `O(1)` spatial hash / 2D caustic grid driven by traced refracted photon packets (`dielectric_caustics`), cleanly complementing Fresnel Beer–Lambert transmittance for non-caustic glass.
+- **Zero-Allocation Participating Media (`code/Volume.h`)**: Analytical homogeneous slabs/blobs (`BlobMedium`) and ray-interval heterogeneous triangle-mesh volumes (`MeshMedium`) evaluated without per-ray heap allocations.
+- **Sampling & Shading (`code/Renderer.h`, `code/Material.h`, `code/PerlinNoise.h`, `code/Texture.h`)**: Deterministic `8x8` lock-free tiled work-stealing, Welford adaptive variance sampling (`4x4` stratified batches), ACES Filmic / Reinhard / clamp tone mapping, tangent-space normal & roughness mapping, thin-lens depth of field, equirectangular `.hdr` IBL (`assets/env/studio.hdr`), and transform-invariant object-space 3D Perlin marble, wood, and 3D surface bump shaders.
+
+### 2. `raytracer_gpu` — Apple Silicon MetalRT + ReSTIR DI + MetalFX Engine & Mini-Game
+- **2-Queue Wavefront Spatiotemporal ReSTIR DI (`code/gpu/Raytracer.metal`, `code/gpu/MetalRenderer.mm`)**: Hardware Metal ray-tracing TLAS/BLAS traversal (`MTLAccelerationStructure`), Alias-Table RIS initial candidate sampling, temporal motion-vector reprojection (`prev_world_from_curr`), spatial neighbor resampling, and separated indirect wavefront queues (`wavefrontGlossyKernel` vs `wavefrontGlassKernel` with `Q16.16` atomic accumulation).
+- **Two-Stage `0.25x` MetalFX Temporal Upscaler Cascade**: Combines `MTLFXTemporalScaler` with optional spatial upscaling (`0.25x` to `1.0x` render scale, dynamic motion scaling, or `OFF` native).
+- **Perceptual Foveation & Low-Latency Motion Reflex**: Tursun et al. (2019) contrast-masked eccentricity + 3D distance ray budgeting (`FovLOD`, zero stationary bias after progressive frame 4) paired with 1-in-flight frame queueing, just-in-time pose latching, and Direct-to-Drawable present (`LowLat`).
+- **Thin-Lens DoF & Dynamic Raycast Autofocus**: Live aperture radius control (`-`/`=`), toggle (`O`), and center-pixel autofocus (`F`) raycasting both static TLAS geometry and dynamic physics bodies (`GameWorld::raycastWorld`).
+- **Interactive *Alchemist's Sanctum Trial* Mini-Game (`code/gpu/GamePhysics.h`, `code/gpu/InteractiveApp.mm`)**: C++17 4-substep / 6-iteration sequential-impulse rigid-body physics engine with Swept Sphere CCD, OBB-OBB SAT, kinematic moving platforms & orbiting hazards, first-person capsule controller (jump, coyote time, crouch, sprint, step-up, wall-slide), solid collision across both Game Mode and Free-Fly Mode (`N` toggles noclip), telekinesis grab/throw, glowing Arcane Plasma Blaster, shattering crystal target waves, `kDynRing = 4` Shared buffers with inline GPU TLAS rebuild, and a `hudOverlayKernel` GPU HUD.
+
+| Naive 1-Light vs Spatiotemporal ReSTIR DI (1 spp) | Live Ray-Traced *Alchemist's Sanctum Trial* (720p, HUD + Physics) |
+| :---: | :---: |
+| ![ReSTIR 1 spp Comparison](renders/comp_restir_1spp_naive_vs_full.png) | ![Alchemist's Sanctum Trial Live 720p](renders/game_collision_fix_720p.png) |
+
+---
+
+## Repository Layout
+
+```text
+.
+├── CMakeLists.txt           # C++17 build: raytracer, verify_tests, and (on Apple) raytracer_gpu
+├── README.md
+├── assets/
+│   ├── env/                 # Equirectangular studio.hdr environment map
+│   ├── meshes/              # .obj/.mtl geometry (bunny, goblet, pedestal, flask, medallion, smoke)
+│   └── textures/            # PBR albedo & tangent-space normal maps + sanity bump maps
+├── code/
+│   ├── BVH.h, Mesh.h        # Two-level SAH BVH, TriAccel, and OBJ/MTL loader
+│   ├── Core.h, Camera.h     # Math primitives, RNG, ACES tone mapping, thin-lens camera
+│   ├── Image.h, Texture.h   # HDR/PNG/PPM image I/O and bilinear texture sampling
+│   ├── Lights.h, Shapes.h   # Point/Quad/Sphere area lights, analytic & transformed shapes
+│   ├── Material.h, Volume.h # Lambert, metal/glossy, Beer-Lambert dielectric, MeshMedium/BlobMedium
+│   ├── PerlinNoise.h        # 3D Perlin marble, walnut wood, and procedural bump evaluation
+│   ├── PhotonMap.h          # Caustic photon tracer and O(1) baked floor grid
+│   ├── Renderer.h           # Multithreaded tiled path tracer & Welford adaptive sampling
+│   ├── Scenes.h             # Hero, sanity, comparison, and 52-light sanctum scene builders
+│   ├── main.cpp             # CPU renderer CLI
+│   ├── verify_tests.cpp     # 6 automated CPU verification suites
+│   └── gpu/
+│       ├── GpuTypes.h           # Shared CPU/Metal structs (GPUObject, GPUUniforms, GPUHudUniforms)
+│       ├── GpuSceneUploader.h   # Scene packer, Alias Table builder, and dynamic index maps
+│       ├── GamePhysics.h        # 3D rigid-body/capsule physics, arena builder, 9 self-tests
+│       ├── MetalRenderer.h/.mm  # MetalRT, ReSTIR, Wavefront, MetalFX, ring TLAS & HUD passes
+│       ├── Raytracer.metal      # Metal raytracing kernels & HUD overlay shader
+│       └── InteractiveApp.mm    # Cocoa/MetalKit interactive viewer, game loop & headless CLI
+├── renders/                 # Curated showcase and comparison PNGs
+└── scripts/
+    ├── generate_assets.py   # Procedural mesh & PBR texture generator
+    └── render_all.sh        # Builds Release targets, runs verify_tests, renders all CPU figures
+```
+
+---
+
+## Build & Automated Verification
+
+```bash
+# Configure and compile Release targets (raytracer, verify_tests, and raytracer_gpu on macOS)
+cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j10
+
+# Run the 6 CPU verification suites (BVH equivalence, thread determinism, normal sanity, Beer-Lambert/MeshMedium, Perlin invariance, caustic grid throughput)
+./build/verify_tests
+
+# Run the 9 C++17 GamePhysics collision, CCD, stacking, capsule & wave self-tests
+./build/raytracer_gpu --test-physics
+```
+
+---
+
+## Interactive Launch (`raytracer_gpu`)
+
+```bash
+# Launch interactive Metal raytracer viewer on the hero scene ("The Alchemist's Study Table")
+./build/raytracer_gpu
+
+# Launch directly into Scene 9 ("Alchemist's Sanctum Trial") in playable Game Mode
+./build/raytracer_gpu --game
+```
+
+### Interactive Controls
+
+| Key / Input | Action |
+| :--- | :--- |
+| `W` `A` `S` `D` / `Q` `E` / `Space` `C` | Move camera (Free-Fly) or walk/jump/crouch (Game Mode); `Shift` sprints (`3x` Free-Fly, `1.75x` Game Mode) |
+| `Left-Drag` / `Arrow Keys` | Look around (`Right-Click` toggles mouse capture; `Esc` releases mouse capture or quits) |
+| `1` – `9` | Switch scenes (`1:hero`, `2:comp_caustic`, `3:comp_perlin`, `4:comp_glossy`, `5:comp_media`, `6:comp_env`, `7:comp_normal_detail`, `8:restir_sanctum`, `9:alchemist_game`) |
+| `Tab` | Toggle between **Game Mode** (gravity + capsule collisions + platforms + HUD) and **Free-Fly Mode** |
+| `N` | Toggle **Noclip** (`OFF` by default; both Game Mode and Free-Fly collide solidly with scene geometry unless enabled) |
+| `Left-Click` (captured) / `X` | Fire Arcane Plasma Blaster projectile (or throw telekinetically held object) |
+| `E` (Game Mode) | Grab or drop nearest dynamic object via Telekinesis (`Q`/`E` fly vertically in Free-Fly Mode) |
+| `K` | Spawn bouncy glowing Arcane Orb shower in `alchemist_game` |
+| `H` | Toggle GPU HUD overlay |
+| `U` / `,` / `.` | Cycle Upscaler (`DYNAMIC` / `MetalFX` / `OFF`) / Decrease or increase render scale (`0.25`, `0.34`, `0.50`, `0.67`, `0.75`, `1.00`) |
+| `G` / `B` | Toggle `FULL ST ReSTIR` <-> `Naive 1-Light` / Cycle all 5 ReSTIR modes (`full`, `temporal`, `ris`, `naive1`, `off`) |
+| `[` / `]` | Decrease / Increase SPP per frame (`1`, `2`, `4`, `8`, `16`) |
+| `O` / `F` / `-` / `=` | Toggle Thin-Lens DoF / Autofocus center pixel (static + physics bodies) / Decrease or increase aperture radius |
+| `V` / `T` / `R` | Toggle Volumes / Progressive Accumulation / Reset camera or restart game wave |
+| `L` / `M` | Toggle `FovLOD` (Perceptual + 3D Distance Budgeting) / `LowLat` (Motion Reflex) |
+| `P` | Save screenshot PNG to `renders/gpu_capture.png` |
+
+---
+
+## CLI Reference
+
+### CPU Raytracer (`./build/raytracer`)
+
+```text
+Usage: ./build/raytracer [options | output_path]
+  --scene <name>       Scene name (hero, sanity_normal_off, sanity_normal_flat,
+                       sanity_normal_bump, comp_normal_detail, comp_stochastic,
+                       comp_glossy, comp_env, comp_caustic, comp_media, comp_perlin)
+  --width <int>        Image width (default: 1920 for hero, 1280 otherwise)
+  --height <int>       Image height (default: 1080 for hero, 720 otherwise)
+  --spp <int>          Samples per pixel (default: 64)
+  --depth <int>        Max ray recursion depth (default: 7)
+  --threads <int>      Worker thread count (0 = auto)
+  --photons <int>      Photons per caustic target (default: 600000)
+  --exposure <float>   Tone map exposure (default: 1.0)
+  --tonemap <mode>     aces | reinhard | none (default: aces)
+  --output <path>      Output image (.png or .ppm; default: ./result.ppm)
+  --ppm <path>         Optional secondary PPM output path
+  --no-adaptive        Disable Welford adaptive sampling
+  --adaptive-tol <f>   Adaptive sampling tolerance (default: 0.012)
+  --quiet              Disable progress output
+```
+
+For full batch rendering (builds Release, runs `verify_tests`, renders all comparison scenes, builds crops, and renders `renders/hero_1920x1080.png` + `./result.ppm`), run:
+
+```bash
+bash scripts/render_all.sh
+```
+
+### Metal GPU Raytracer (`./build/raytracer_gpu`)
+
+```text
+Usage: ./build/raytracer_gpu [options]
+  --scene <name>         Scene: hero, comp_caustic, comp_perlin, comp_glossy, comp_media,
+                         comp_env, comp_normal_detail, restir_sanctum, alchemist_game
+  --width <int>          Viewport width (default: 1280)
+  --height <int>         Viewport height (default: 720)
+  --spp <int>            Samples per pixel per frame (default: 1)
+  --depth <int>          Max ray bounce depth (default: 5)
+  --frames <int>         Frames to run in --headless mode (default: 32)
+  --restir <mode>        ReSTIR mode: full, temporal, ris, naive1, off (default: full)
+  --upscale <mode>       Upscale mode: dynamic, metalfx, off (default: dynamic)
+  --render-scale <f>     Internal render scale in [0.25, 1.0] (default: 0.25)
+  --perceptual <on|off>  Perceptual contrast foveation + 3D distance budgeting (default: on)
+  --low-latency <on|off> Low-latency motion reflex + 1-frame queue cap (default: on)
+  --dof <on|off>         Enable Thin-Lens DoF (default: scene-dependent)
+  --motion-sim           Simulate continuous camera motion in --headless mode
+  --game                 Start GUI directly in Scene 9 ('alchemist_game') Game Mode
+  --game-sim             Simulate live AI gameplay in --headless mode
+  --test-physics         Run 9 C++17 GamePhysics solver self-tests and exit
+  --no-accum             Disable multi-frame image accumulation
+  --headless             Run offscreen benchmark without GUI window
+  --output <path.png>    Output PNG path in headless mode (default: renders/gpu_hero.png)
+  -h, --help             Show this help message
+```

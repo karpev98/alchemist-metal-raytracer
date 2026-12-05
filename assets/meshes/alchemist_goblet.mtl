@@ -1,0 +1,8 @@
+# Alchemist Goblet Material
+newmtl AlchemistBrass
+Ka 0.18 0.13 0.05
+Kd 0.86 0.66 0.28
+Ks 0.96 0.86 0.56
+Ns 110.0
+Ni 1.5
+d 1.0

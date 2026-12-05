@@ -1,0 +1,8 @@
+# Alchemist Flask Material
+newmtl EmeraldGlass
+Ka 0.02 0.05 0.03
+Kd 0.12 0.68 0.38
+Ks 1.0 1.0 1.0
+Ns 250.0
+Ni 1.52
+d 0.15

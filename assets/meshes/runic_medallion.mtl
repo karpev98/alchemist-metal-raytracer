@@ -1,0 +1,9 @@
+# Runic Medallion Material
+newmtl RunicBronze
+Ka 0.14 0.10 0.05
+Kd 0.72 0.55 0.28
+Ks 0.85 0.72 0.45
+Ns 80.0
+map_Kd ../textures/runic_seal_albedo.png
+map_Bump ../textures/runic_seal_normal.png
+d 1.0

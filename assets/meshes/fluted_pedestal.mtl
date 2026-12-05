@@ -1,0 +1,7 @@
+# Classical Fluted Pedestal Material
+newmtl CarvedWalnut
+Ka 0.10 0.07 0.04
+Kd 0.42 0.26 0.14
+Ks 0.35 0.28 0.22
+Ns 48.0
+d 1.0
