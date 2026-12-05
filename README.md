@@ -35,6 +35,23 @@ At startup, `MetalRenderer::initialize` probes Apple GPU family capabilities (`A
 | **Analytic Primitives (`AnalyticRTMode::AUTO`)** | Shader loop for `<= 48` analytics; unified HW BBox TLAS + IFT (`unitSphereIsect`, `unitBoxIsect`, `unitQuadIsect`) above `48` | Unified HW BBox TLAS + `MTLIntersectionFunctionTable` always enabled | Unified HW BBox TLAS + `MTLIntersectionFunctionTable` always enabled | `--analytic-rt <auto\|on\|off>` / `Y` key |
 | **Denoising (`DenoiserMode::AUTO`)** | `MTLFXTemporalDenoisedScaler` when available (else `NEURAL` fallback in `1 spp` motion) | `MTLFXTemporalDenoisedScaler` (or `NEURAL` fallback if unavailable) | **`BOTH`**: inline `mpp::tensor_ops::matmul2d` Shader Tensor neural RR + `MTLFXTemporalDenoisedScaler` | `--denoiser <auto\|metalfx\|neural\|both\|off>` / `I` key |
 
+### Measured Apple Silicon Benchmarks (M1 Pro vs. M5 Max)
+
+Observed headless benchmarks on **Apple M1 Pro (`Apple7`, `Metal4=ON`, `HW-RT=OFF`, `NeuralAccel=OFF`, `MSL 4.1`)** vs. **Apple M5 Max (`Apple10`, 18 CPU cores / 40 GPU cores, `Metal4=ON`, `HW-RT=ON`, `NeuralAccel=ON`, `MSL 4.1`, `maxThreadsPerGroup=1024`)**:
+
+| Benchmark (`--depth 5 --restir full` unless noted) | Apple M1 Pro (`Apple7`) | Apple M5 Max (`Apple10`) | Key Takeaway |
+| :--- | :--- | :--- | :--- |
+| **CPU `verify_tests` Multi-Thread Scaling** | `5.21x`–`8.05x` (`10` threads, `0.078–0.100 s`) | **`14.20x`** (`18` threads, **`0.0277 s`**) | Bit-identical across `1` vs `18` threads |
+| **CPU Baked 2D Caustic Grid Lookups** | `118.9`–`124.7 M lookups/s` | **`296.34 M lookups/s`** (`0.0169 s` for 5M) | `~2.4x` higher `O(1)` grid throughput |
+| **`hero` `720p` (`16f`, `2 spp`, `1.0x`) BBox RT Parity** | `RMS = 0.0348 / 255` (`77.30 dB`) | `RMS = 0.0433 / 255` (`75.40 dB`) | Sub-LSB `HW-BBox` vs analytic shader parity |
+| **`hero` `720p` (`64f`, `1 spp`, `1.0x` native)** | `52.52 ms/f` (`19.04 GPU FPS`) | **`5.59 ms/f` (`178.79 GPU FPS`)** | **`9.4x`** faster native `1280x720` path tracing |
+| **`alchemist_game` `720p` Native (`232` inst, `1.0x`, `1 spp`)** | — | `9.14 ms/f` (`109.40 FPS`) → **`3.91 ms/f` (`255.91 GPU FPS`)** | **`2.34x`** 3rd-gen HW BBox RT speedup (`--analytic-rt on` vs `off`) |
+| **`hero` `720p` (`8f`, `1 spp`, `0.5x` MetalFX) Neural Tensor RR** | `26.04`–`29.00 ms/f` (`34.5–38.4 GPU FPS`) | **`5.69 ms/f` (`175.69 GPU FPS`)** | **`4.6x–5.1x`** speedup on `mpp::tensor_ops::matmul2d` (`NeuralAccel=ON`) |
+| **`hero` `720p` (`8f`, `1 spp`, `0.5x`) `MTLFXTemporalDenoisedScaler`** | `21.18 ms/f`, `21.86 → 22.57 dB` PSNR | `12.92 ms/f`, `21.59 → 22.57 dB` PSNR (`UBFNet/dBFNet fused-MXU`) | Denoises `1 spp` speckle cleanly vs `64f` ref |
+| **Live `--game --game-sim` (`0.25x` MetalFX, `AUTO` Denoiser, `720p`)** | `4.54 ms/f` (`220.15 GPU FPS`, `4.87 ms` lat) | **`4.89 ms/f` (`204.69 GPU FPS`, `5.04 ms` lat)** | M5 Max `AUTO` runs **`BOTH`** denoisers (`MTL` + `Neural`) |
+| **Live `--game --game-sim` (`0.25x` MetalFX, `AUTO` Denoiser, `1080p`)** | — | **`6.67 ms/f` (`149.90 GPU FPS`, `6.83 ms` lat)** | Full `1080p` interactive physics + `232` RT instances |
+| **Live `--game --game-sim` (`0.25x` MetalFX, `AUTO` Denoiser, `4K`)** | — | **`11.78 ms/f` (`84.87 GPU FPS`, `11.98 ms` lat)** | **`84.9 GPU FPS`** at `3840x2160` with `BOTH` denoisers |
+
 ---
 
 ## Repository Layout
