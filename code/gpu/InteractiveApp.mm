@@ -51,6 +51,8 @@ struct AppOptions {
     float render_scale = 0.25f;
     bool enable_perceptual = true;
     bool enable_low_latency = true;
+    AnalyticRTMode analytic_rt_mode = AnalyticRTMode::AUTO;
+    DenoiserMode denoiser_mode = DenoiserMode::AUTO;
     bool has_dof_override = false;
     bool enable_dof = true;
     bool motion_sim = false;
@@ -73,6 +75,8 @@ void printUsage(const char* argv0) {
               << "  --render-scale <f>    Internal render scale in [0.25, 1.0] (default: 0.25)\n"
               << "  --perceptual <on|off> Perceptual contrast foveation + 3D distance budgeting (default: on)\n"
               << "  --low-latency <on|off> Low-latency motion reflex + 1-frame queue cap (default: on)\n"
+              << "  --analytic-rt <auto|on|off> HW BBox TLAS for analytic shapes (default: auto)\n"
+              << "  --denoiser <auto|metalfx|neural|both|off> Denoiser pipeline (default: auto)\n"
               << "  --dof <on|off>        Enable Thin-Lens DoF (default: scene-dependent)\n"
               << "  --motion-sim          Simulate continuous camera motion in --headless mode\n"
               << "  --game                Start GUI directly in Scene 9 ('alchemist_game') Game Mode\n"
@@ -103,6 +107,22 @@ bool parseUpscaleMode(const std::string& val, UpscaleMode& out_mode) {
     if (val == "dynamic") { out_mode = UpscaleMode::DYNAMIC; return true; }
     if (val == "metalfx") { out_mode = UpscaleMode::METALFX; return true; }
     if (val == "off") { out_mode = UpscaleMode::OFF; return true; }
+    return false;
+}
+
+bool parseAnalyticRTMode(const std::string& val, AnalyticRTMode& out_mode) {
+    if (val == "auto") { out_mode = AnalyticRTMode::AUTO; return true; }
+    if (val == "on" || val == "1" || val == "true") { out_mode = AnalyticRTMode::ON; return true; }
+    if (val == "off" || val == "0" || val == "false") { out_mode = AnalyticRTMode::OFF; return true; }
+    return false;
+}
+
+bool parseDenoiserMode(const std::string& val, DenoiserMode& out_mode) {
+    if (val == "auto") { out_mode = DenoiserMode::AUTO; return true; }
+    if (val == "metalfx") { out_mode = DenoiserMode::METALFX; return true; }
+    if (val == "neural") { out_mode = DenoiserMode::NEURAL; return true; }
+    if (val == "both") { out_mode = DenoiserMode::BOTH; return true; }
+    if (val == "off") { out_mode = DenoiserMode::OFF; return true; }
     return false;
 }
 
@@ -166,6 +186,18 @@ bool parseArgs(int argc, const char** argv, AppOptions& opts) {
             const char* v = needVal("--low-latency");
             if (!v || !parseOnOff(v, opts.enable_low_latency)) {
                 std::cerr << "Invalid --low-latency value (expected on|off)\n";
+                return false;
+            }
+        } else if (arg == "--analytic-rt") {
+            const char* v = needVal("--analytic-rt");
+            if (!v || !parseAnalyticRTMode(v, opts.analytic_rt_mode)) {
+                std::cerr << "Invalid --analytic-rt mode (expected auto|on|off)\n";
+                return false;
+            }
+        } else if (arg == "--denoiser") {
+            const char* v = needVal("--denoiser");
+            if (!v || !parseDenoiserMode(v, opts.denoiser_mode)) {
+                std::cerr << "Invalid --denoiser mode (expected auto|metalfx|neural|both|off)\n";
                 return false;
             }
         } else if (arg == "--dof") {
@@ -316,6 +348,8 @@ Scene buildAndPrepareScene(const std::string& name,
         _settings.render_scale = opts.render_scale;
         _settings.enable_perceptual_foveation = opts.enable_perceptual;
         _settings.enable_low_latency_motion = opts.enable_low_latency;
+        _settings.analytic_rt_mode = opts.analytic_rt_mode;
+        _settings.denoiser_mode = opts.denoiser_mode;
         _settings.gaze_uv = glm::vec2(0.5f, 0.5f);
         _settings.in_motion = false;
 
@@ -696,6 +730,8 @@ Scene buildAndPrepareScene(const std::string& name,
           << " Vol:" << (_lastTitleSettings.enable_volumes ? "ON" : "OFF")
           << " FovLOD:" << (_settings.enable_perceptual_foveation ? "ON" : "OFF")
           << " LowLat:" << (_settings.enable_low_latency_motion ? "ON" : "OFF")
+          << " RT:" << analyticRTModeLabel(_settings.analytic_rt_mode)
+          << " Den:" << denoiserModeLabel(_settings.denoiser_mode)
           << (_noclip ? " | [Noclip]" : "")
           << " | Pos(" << std::setprecision(2) << _cam.eye.x << ", " << _cam.eye.y << ", " << _cam.eye.z << ")";
     NSString* nsTitle = [NSString stringWithUTF8String:title.str().c_str()];
@@ -779,7 +815,7 @@ Scene buildAndPrepareScene(const std::string& name,
 
     NSString* chars = [event.charactersIgnoringModifiers lowercaseString];
     unichar ch = (chars && chars.length > 0) ? [chars characterAtIndex:0] : 0;
-    if (ch == 0 && kc != 31 && kc != 45) return;
+    if (ch == 0 && kc != 31 && kc != 45 && kc != 16 && kc != 34) return;
 
     if (ch == '\t') return;
 
@@ -967,6 +1003,32 @@ Scene buildAndPrepareScene(const std::string& name,
         _hudEnabled = !_hudEnabled;
         _renderer.setHudState(_gameWorld.buildHudUniforms(_renderer.width(), _renderer.height(), _hudEnabled, _cam));
         std::cout << "[HUD] " << (_hudEnabled ? "ON" : "OFF") << "\n";
+    } else if (ch == 'y' || kc == 16) {
+        if (_settings.analytic_rt_mode == AnalyticRTMode::AUTO) _settings.analytic_rt_mode = AnalyticRTMode::ON;
+        else if (_settings.analytic_rt_mode == AnalyticRTMode::ON) _settings.analytic_rt_mode = AnalyticRTMode::OFF;
+        else _settings.analytic_rt_mode = AnalyticRTMode::AUTO;
+        _renderer.resetMetalFXHistory();
+        _renderer.resetTemporalHistory();
+        _frameIndex = 0u;
+        _accumSpp = 0u;
+        _lastTitleSettings = _settings;
+        _lastTitleUpdate = std::chrono::steady_clock::time_point{};
+        [self updateWindowTitle];
+        std::cout << "[AnalyticRT] " << analyticRTModeLabel(_settings.analytic_rt_mode) << "\n";
+    } else if (ch == 'i' || kc == 34) {
+        if (_settings.denoiser_mode == DenoiserMode::AUTO) _settings.denoiser_mode = DenoiserMode::METALFX;
+        else if (_settings.denoiser_mode == DenoiserMode::METALFX) _settings.denoiser_mode = DenoiserMode::NEURAL;
+        else if (_settings.denoiser_mode == DenoiserMode::NEURAL) _settings.denoiser_mode = DenoiserMode::BOTH;
+        else if (_settings.denoiser_mode == DenoiserMode::BOTH) _settings.denoiser_mode = DenoiserMode::OFF;
+        else _settings.denoiser_mode = DenoiserMode::AUTO;
+        _renderer.resetMetalFXHistory();
+        _renderer.resetTemporalHistory();
+        _frameIndex = 0u;
+        _accumSpp = 0u;
+        _lastTitleSettings = _settings;
+        _lastTitleUpdate = std::chrono::steady_clock::time_point{};
+        [self updateWindowTitle];
+        std::cout << "[Denoiser] " << denoiserModeLabel(_settings.denoiser_mode) << "\n";
     } else if (ch == 'n' || kc == 45) {
         _noclip = !_noclip;
         if (!_noclip && _gameMode && _gameWorld.initialized) {
@@ -1135,7 +1197,7 @@ Scene buildAndPrepareScene(const std::string& name,
               << "  [ / ]                 : Decrease / Increase SPP per frame (1, 2, 4, 8, 16)\n"
               << "  O / F / - / =         : Toggle DoF / Autofocus center pixel / Aperture radius -/+\n"
               << "  V / T / R             : Toggle Volumes / Progressive Accum / Reset camera/wave\n"
-              << "  L / M                 : Toggle FovLOD (Perceptual+Distance) / LowLat (Motion Reflex)\n"
+              << "  L / M / Y / I         : Toggle FovLOD / LowLat / Cycle AnalyticRT / Cycle Denoiser\n"
               << "  Tab / N / X / E / K / H: Toggle Game Mode / Noclip / Blaster / Telekinesis / Orbs / HUD\n"
               << "  Left-Click (captured) : Fire Arcane Plasma Blaster (or throw grabbed object)\n"
               << "  1..9                  : Switch scenes (1:hero .. 8:restir_sanctum, 9:alchemist_game)\n"
@@ -1216,6 +1278,8 @@ int main(int argc, const char** argv) {
             settings.render_scale = opts.render_scale;
             settings.enable_perceptual_foveation = opts.enable_perceptual;
             settings.enable_low_latency_motion = opts.enable_low_latency;
+            settings.analytic_rt_mode = opts.analytic_rt_mode;
+            settings.denoiser_mode = opts.denoiser_mode;
             settings.in_motion = opts.motion_sim || opts.game_sim;
 
             std::function<void(uint32_t, double, CameraState&, RenderSettings&)> step_cb;

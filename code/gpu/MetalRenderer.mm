@@ -7,6 +7,7 @@
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <simd/simd.h>
 
 #include <algorithm>
 #include <atomic>
@@ -138,6 +139,8 @@ struct MetalRenderer::Impl {
     id<MTLComputePipelineState> wf_glossy_pipeline = nil;
     id<MTLComputePipelineState> wf_glass_pipeline = nil;
     id<MTLComputePipelineState> wf_resolve_glass_pipeline = nil;
+    id<MTLComputePipelineState> extract_denoiser_guides_pipeline = nil;
+    id<MTLComputePipelineState> neural_reconstruct_pipeline = nil;
     id<MTLComputePipelineState> present_accum_pipeline = nil;
     id<MTLComputePipelineState> present_tonemap_pipeline = nil;
     id<MTLComputePipelineState> hud_overlay_pipeline = nil;
@@ -149,23 +152,34 @@ struct MetalRenderer::Impl {
     // MetalFX temporal + optional spatial cascade (lazily sized to exact input resolution in_w x in_h)
     id<MTLFXTemporalScaler> fx_scaler = nil;
     id<MTLFXSpatialScaler> fx_spatial_scaler = nil;
+#if defined(__MAC_26_0)
+    id<MTLFXTemporalDenoisedScaler> fx_denoised_scaler API_AVAILABLE(macos(26.0)) = nil;
+#endif
     bool supports_metalfx = false;
     bool fx_needs_reset = true;
     bool fx_use_spatial_cascade = false;
+    bool fx_using_denoised_scaler = false;
     int fx_in_w = 0;
     int fx_in_h = 0;
     int fx_mid_w = 0;
     int fx_mid_h = 0;
 
     // Output & intermediate textures
-    id<MTLTexture> raw_hdr_tex = nil;    // RGBA16Float (width x height, 1.0x native path)
-    id<MTLTexture> fx_color_tex = nil;   // RGBA16Float (fx_in_w x fx_in_h, MetalFX input)
-    id<MTLTexture> fx_depth_tex = nil;   // Depth32Float (fx_in_w x fx_in_h, MetalFX depth)
-    id<MTLTexture> fx_motion_tex = nil;  // RG16Float (fx_in_w x fx_in_h, MetalFX motion)
-    id<MTLTexture> fx_mid_tex = nil;     // RGBA16Float (fx_mid_w x fx_mid_h, Temporal->Spatial intermediate)
-    id<MTLTexture> fx_output_tex = nil;  // RGBA16Float (width x height, MetalFX output)
-    id<MTLTexture> accum_tex = nil;      // RGBA32Float (width x height, 1.0x progressive accumulation)
-    id<MTLTexture> out_tex = nil;        // BGRA8Unorm (width x height, display & PNG capture)
+    id<MTLTexture> raw_hdr_tex = nil;     // RGBA16Float (width x height, 1.0x native path)
+    id<MTLTexture> raw_neural_tex = nil;  // RGBA16Float (width x height, native Neural Ray-Recon output)
+    id<MTLTexture> fx_color_tex = nil;    // RGBA16Float (fx_in_w x fx_in_h, MetalFX input)
+    id<MTLTexture> fx_neural_tex = nil;   // RGBA16Float (fx_in_w x fx_in_h, MetalFX Neural Ray-Recon output)
+    id<MTLTexture> fx_depth_tex = nil;    // Depth32Float (fx_in_w x fx_in_h, MetalFX depth)
+    id<MTLTexture> fx_motion_tex = nil;   // RG16Float (fx_in_w x fx_in_h, MetalFX motion)
+    id<MTLTexture> fx_diff_alb_tex = nil; // RGBA16Float (fx_in_w x fx_in_h, DenoisedScaler diffuse albedo)
+    id<MTLTexture> fx_spec_alb_tex = nil; // RGBA16Float (fx_in_w x fx_in_h, DenoisedScaler specular albedo)
+    id<MTLTexture> fx_normal_tex = nil;   // RGBA16Float (fx_in_w x fx_in_h, DenoisedScaler world normal)
+    id<MTLTexture> fx_rough_tex = nil;    // R16Float (fx_in_w x fx_in_h, DenoisedScaler roughness)
+    id<MTLTexture> fx_exposure_tex = nil; // R16Float (1x1 = 1.0h, DenoisedScaler fixed preExposure=1)
+    id<MTLTexture> fx_mid_tex = nil;      // RGBA16Float (fx_mid_w x fx_mid_h, Temporal->Spatial intermediate)
+    id<MTLTexture> fx_output_tex = nil;   // RGBA16Float (width x height, MetalFX output)
+    id<MTLTexture> accum_tex = nil;       // RGBA32Float (width x height, 1.0x progressive accumulation)
+    id<MTLTexture> out_tex = nil;         // BGRA8Unorm (width x height, display & PNG capture)
 
     // Hardware scene textures (MTLStorageModePrivate)
     id<MTLTexture> scene_tex_array = nil;
@@ -178,11 +192,20 @@ struct MetalRenderer::Impl {
     // Native Metal RT Acceleration Structures
     std::vector<id<MTLAccelerationStructure>> blas_list;
     id<MTLAccelerationStructure> tlas = nil;
+    id<MTLFunction> isect_sphere_fn = nil;
+    id<MTLFunction> isect_box_fn = nil;
+    id<MTLFunction> isect_quad_fn = nil;
+    id<MTLIntersectionFunctionTable> ift_brute_force = nil;
+    id<MTLIntersectionFunctionTable> ift_restir_init = nil;
+    id<MTLIntersectionFunctionTable> ift_restir_direct = nil;
+    id<MTLIntersectionFunctionTable> ift_wf_glossy = nil;
+    id<MTLIntersectionFunctionTable> ift_wf_glass = nil;
 
     // Private Scene Buffers
     id<MTLBuffer> instance_to_obj_buf = nil;
     id<MTLBuffer> objects_buf = nil;
     id<MTLBuffer> analytic_obj_indices_buf = nil;
+    id<MTLBuffer> analytic_emitter_indices_buf = nil;
     id<MTLBuffer> tri_shading_buf = nil;
     id<MTLBuffer> vertices_buf = nil;
     id<MTLBuffer> tri_indices_buf = nil;
@@ -238,8 +261,10 @@ struct MetalRenderer::Impl {
     size_t scene_gpu_bytes = 0;
 
     // Scene metadata
+    GpuHardwareCaps caps{};
     uint32_t num_analytic_bounded = 0;
     uint32_t num_analytic_infinite = 0;
+    uint32_t num_analytic_emitters = 0;
     uint32_t num_lights = 0;
     uint32_t num_mesh_media = 0;
     uint32_t num_blob_media = 0;
@@ -264,6 +289,41 @@ struct MetalRenderer::Impl {
     glm::vec2 floor_min_xz{-8.0f, -8.0f};
     glm::vec2 floor_max_xz{8.0f, 8.0f};
 
+    void resolveDenoiserFlags(const RenderSettings& settings,
+                              bool use_metalfx_upscale,
+                              bool& out_metalfx_denoised,
+                              bool& out_neural_rr) const {
+        out_metalfx_denoised = false;
+        out_neural_rr = false;
+        if (settings.restir_mode == ReSTIRMode::OFF) return;
+
+        switch (settings.denoiser_mode) {
+            case DenoiserMode::OFF:
+                break;
+            case DenoiserMode::METALFX:
+                out_metalfx_denoised = caps.supports_metalfx_denoiser;
+                break;
+            case DenoiserMode::NEURAL:
+                out_neural_rr = (neural_reconstruct_pipeline != nil);
+                break;
+            case DenoiserMode::BOTH:
+                out_metalfx_denoised = caps.supports_metalfx_denoiser;
+                out_neural_rr = (neural_reconstruct_pipeline != nil);
+                break;
+            case DenoiserMode::AUTO:
+                if (caps.has_neural_accelerators) {
+                    out_metalfx_denoised = caps.supports_metalfx_denoiser && (settings.upscale_mode != UpscaleMode::OFF);
+                    out_neural_rr = (neural_reconstruct_pipeline != nil) &&
+                                    (use_metalfx_upscale || settings.in_motion || settings.spp_per_frame == 1);
+                } else if (caps.supports_metalfx_denoiser && (settings.upscale_mode != UpscaleMode::OFF) && use_metalfx_upscale) {
+                    out_metalfx_denoised = true;
+                } else if (!caps.supports_metalfx_denoiser && settings.in_motion && settings.spp_per_frame == 1) {
+                    out_neural_rr = (neural_reconstruct_pipeline != nil);
+                }
+                break;
+        }
+    }
+
     GPUUniforms buildUniforms(const CameraState& cam,
                               const RenderSettings& settings,
                               int render_w,
@@ -274,7 +334,8 @@ struct MetalRenderer::Impl {
                               float jx,
                               float jy,
                               bool use_jitter,
-                              bool use_metalfx) const {
+                              bool use_metalfx,
+                              bool active_neural_rr) const {
         GPUUniforms u{};
         u.camera_eye = glm::vec4(cam.eye, cam.aperture_radius);
         u.camera_forward = glm::vec4(cam.forward, cam.focal_distance);
@@ -358,6 +419,17 @@ struct MetalRenderer::Impl {
             perceptual_strength,
             settings.in_motion ? 1.0f : 0.0f
         );
+        const bool auto_bbox_rt = caps.has_hw_raytracing || (num_analytic_bounded > 48u);
+        const bool use_hw_bbox_rt =
+            (settings.analytic_rt_mode == AnalyticRTMode::ON)  ? (num_analytic_bounded > 0u && has_tlas_meshes) :
+            (settings.analytic_rt_mode == AnalyticRTMode::OFF) ? false :
+                                                                 (auto_bbox_rt && num_analytic_bounded > 0u && has_tlas_meshes);
+        u.hw_denoise_flags = glm::uvec4(
+            use_hw_bbox_rt ? 1u : 0u,
+            active_neural_rr ? 1u : 0u,
+            num_analytic_emitters,
+            caps.apple_family
+        );
         return u;
     }
 
@@ -382,11 +454,13 @@ struct MetalRenderer::Impl {
             ? dyn_alias_buf[dyn_ring_slot] : alias_table_buf;
     }
 
-    void bindRaytracingScene(id<MTLComputeCommandEncoder> enc, const GPUUniforms& uniforms) {
+    void bindRaytracingScene(id<MTLComputeCommandEncoder> enc,
+                             const GPUUniforms& uniforms,
+                             id<MTLIntersectionFunctionTable> ift) {
         [enc setBytes:&uniforms length:sizeof(GPUUniforms) atIndex:0];
         [enc setAccelerationStructure:activeTLAS() atBufferIndex:1];
-        for (id<MTLAccelerationStructure> blas : blas_list) {
-            [enc useResource:blas usage:MTLResourceUsageRead];
+        if (!blas_list.empty()) {
+            [enc useResources:blas_list.data() count:blas_list.size() usage:MTLResourceUsageRead];
         }
         [enc setBuffer:instance_to_obj_buf offset:0 atIndex:2];
         [enc setBuffer:activeObjectsBuf() offset:0 atIndex:3];
@@ -401,30 +475,94 @@ struct MetalRenderer::Impl {
         [enc setBuffer:blob_media_buf offset:0 atIndex:12];
         [enc setBuffer:blobs_buf offset:0 atIndex:13];
         [enc setBuffer:perlin_tables_buf offset:0 atIndex:14];
+        if (ift != nil) {
+            [enc setIntersectionFunctionTable:ift atBufferIndex:27];
+        }
+        [enc setBuffer:analytic_emitter_indices_buf offset:0 atIndex:28];
     }
 
-    void ensureMetalFXForInputSize(int in_w, int in_h) {
+    void ensureMetalFXForInputSize(int in_w, int in_h, bool want_denoised) {
         if (!supports_metalfx || width <= 0 || height <= 0) return;
-        if (fx_scaler != nil && fx_in_w == in_w && fx_in_h == in_h &&
-            fx_color_tex != nil && fx_depth_tex != nil && fx_motion_tex != nil && fx_output_tex != nil &&
+        const bool eff_denoised = want_denoised && caps.supports_metalfx_denoiser;
+        const bool has_scaler = eff_denoised
+#if defined(__MAC_26_0)
+            ? (fx_denoised_scaler != nil)
+#else
+            ? false
+#endif
+            : (fx_scaler != nil);
+        const bool has_guides = !eff_denoised ||
+            (fx_diff_alb_tex != nil && fx_spec_alb_tex != nil && fx_normal_tex != nil &&
+             fx_rough_tex != nil && fx_exposure_tex != nil);
+
+        if (has_scaler && fx_using_denoised_scaler == eff_denoised &&
+            fx_in_w == in_w && fx_in_h == in_h &&
+            fx_color_tex != nil && fx_neural_tex != nil && fx_depth_tex != nil &&
+            fx_motion_tex != nil && fx_output_tex != nil && has_guides &&
             (!fx_use_spatial_cascade || (fx_spatial_scaler != nil && fx_mid_tex != nil))) {
             return;
         }
 
         fx_scaler = nil;
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            fx_denoised_scaler = nil;
+        }
+#endif
         fx_spatial_scaler = nil;
         fx_color_tex = nil;
+        fx_neural_tex = nil;
         fx_depth_tex = nil;
         fx_motion_tex = nil;
+        fx_diff_alb_tex = nil;
+        fx_spec_alb_tex = nil;
+        fx_normal_tex = nil;
+        fx_rough_tex = nil;
         fx_mid_tex = nil;
         fx_output_tex = nil;
         fx_use_spatial_cascade = false;
+        fx_using_denoised_scaler = eff_denoised;
         fx_in_w = in_w;
         fx_in_h = in_h;
         fx_mid_w = 0;
         fx_mid_h = 0;
 
-        if (width <= in_w * 3 && height <= in_h * 3) {
+        if (!fx_exposure_tex) {
+            MTLTextureDescriptor* ed = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR16Float
+                                                                                          width:1
+                                                                                         height:1
+                                                                                      mipmapped:NO];
+            ed.usage = MTLTextureUsageShaderRead;
+            ed.storageMode = MTLStorageModeShared;
+            fx_exposure_tex = [device newTextureWithDescriptor:ed];
+            const uint16_t one_h = floatToHalf(1.0f);
+            [fx_exposure_tex replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&one_h bytesPerRow:2];
+        }
+
+        auto makeTemporalAt = [&](int out_w, int out_h) -> bool {
+            if (eff_denoised) {
+#if defined(__MAC_26_0)
+                if (@available(macOS 26.0, *)) {
+                    MTLFXTemporalDenoisedScalerDescriptor* dd = [[MTLFXTemporalDenoisedScalerDescriptor alloc] init];
+                    dd.colorTextureFormat = MTLPixelFormatRGBA16Float;
+                    dd.depthTextureFormat = MTLPixelFormatDepth32Float;
+                    dd.motionTextureFormat = MTLPixelFormatRG16Float;
+                    dd.diffuseAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+                    dd.specularAlbedoTextureFormat = MTLPixelFormatRGBA16Float;
+                    dd.normalTextureFormat = MTLPixelFormatRGBA16Float;
+                    dd.roughnessTextureFormat = MTLPixelFormatR16Float;
+                    dd.outputTextureFormat = MTLPixelFormatRGBA16Float;
+                    dd.inputWidth = static_cast<NSUInteger>(in_w);
+                    dd.inputHeight = static_cast<NSUInteger>(in_h);
+                    dd.outputWidth = static_cast<NSUInteger>(out_w);
+                    dd.outputHeight = static_cast<NSUInteger>(out_h);
+                    dd.autoExposureEnabled = NO;
+                    dd.requiresSynchronousInitialization = YES;
+                    fx_denoised_scaler = [dd newTemporalDenoisedScalerWithDevice:device];
+                    return (fx_denoised_scaler != nil);
+                }
+#endif
+            }
             MTLFXTemporalScalerDescriptor* fxDesc = [[MTLFXTemporalScalerDescriptor alloc] init];
             fxDesc.colorTextureFormat = MTLPixelFormatRGBA16Float;
             fxDesc.depthTextureFormat = MTLPixelFormatDepth32Float;
@@ -432,36 +570,45 @@ struct MetalRenderer::Impl {
             fxDesc.outputTextureFormat = MTLPixelFormatRGBA16Float;
             fxDesc.inputWidth = static_cast<NSUInteger>(in_w);
             fxDesc.inputHeight = static_cast<NSUInteger>(in_h);
-            fxDesc.outputWidth = static_cast<NSUInteger>(width);
-            fxDesc.outputHeight = static_cast<NSUInteger>(height);
+            fxDesc.outputWidth = static_cast<NSUInteger>(out_w);
+            fxDesc.outputHeight = static_cast<NSUInteger>(out_h);
             fxDesc.inputContentPropertiesEnabled = NO;
             fxDesc.autoExposureEnabled = YES;
             fxDesc.requiresSynchronousInitialization = YES;
             fx_scaler = [fxDesc newTemporalScalerWithDevice:device];
+            return (fx_scaler != nil);
+        };
+
+        bool created_single = false;
+        if (width <= in_w * 3 && height <= in_h * 3) {
+            created_single = makeTemporalAt(width, height);
         }
 
-        if (fx_scaler == nil) {
-            // Exceeds MetalFX Temporal 3.0x limit (or single-pass returned nil): use 2-stage Temporal -> Spatial cascade
+        if (!created_single) {
             fx_use_spatial_cascade = true;
             fx_mid_w = std::clamp(std::max(in_w, (width + 1) / 2), in_w, width);
             fx_mid_h = std::clamp(std::max(in_h, (height + 1) / 2), in_h, height);
-
-            MTLFXTemporalScalerDescriptor* tDesc = [[MTLFXTemporalScalerDescriptor alloc] init];
-            tDesc.colorTextureFormat = MTLPixelFormatRGBA16Float;
-            tDesc.depthTextureFormat = MTLPixelFormatDepth32Float;
-            tDesc.motionTextureFormat = MTLPixelFormatRG16Float;
-            tDesc.outputTextureFormat = MTLPixelFormatRGBA16Float;
-            tDesc.inputWidth = static_cast<NSUInteger>(in_w);
-            tDesc.inputHeight = static_cast<NSUInteger>(in_h);
-            tDesc.outputWidth = static_cast<NSUInteger>(fx_mid_w);
-            tDesc.outputHeight = static_cast<NSUInteger>(fx_mid_h);
-            tDesc.inputContentPropertiesEnabled = NO;
-            tDesc.autoExposureEnabled = YES;
-            tDesc.requiresSynchronousInitialization = YES;
-            fx_scaler = [tDesc newTemporalScalerWithDevice:device];
-            if (!fx_scaler) {
-                fx_use_spatial_cascade = false;
-                return;
+            if (!makeTemporalAt(fx_mid_w, fx_mid_h)) {
+                if (eff_denoised) {
+                    fx_using_denoised_scaler = false;
+                    MTLFXTemporalScalerDescriptor* tDesc = [[MTLFXTemporalScalerDescriptor alloc] init];
+                    tDesc.colorTextureFormat = MTLPixelFormatRGBA16Float;
+                    tDesc.depthTextureFormat = MTLPixelFormatDepth32Float;
+                    tDesc.motionTextureFormat = MTLPixelFormatRG16Float;
+                    tDesc.outputTextureFormat = MTLPixelFormatRGBA16Float;
+                    tDesc.inputWidth = static_cast<NSUInteger>(in_w);
+                    tDesc.inputHeight = static_cast<NSUInteger>(in_h);
+                    tDesc.outputWidth = static_cast<NSUInteger>(fx_mid_w);
+                    tDesc.outputHeight = static_cast<NSUInteger>(fx_mid_h);
+                    tDesc.inputContentPropertiesEnabled = NO;
+                    tDesc.autoExposureEnabled = YES;
+                    tDesc.requiresSynchronousInitialization = YES;
+                    fx_scaler = [tDesc newTemporalScalerWithDevice:device];
+                }
+                if (!fx_scaler) {
+                    fx_use_spatial_cascade = false;
+                    return;
+                }
             }
 
             MTLFXSpatialScalerDescriptor* sDesc = [[MTLFXSpatialScalerDescriptor alloc] init];
@@ -479,6 +626,11 @@ struct MetalRenderer::Impl {
             }
             if (!fx_spatial_scaler) {
                 fx_scaler = nil;
+#if defined(__MAC_26_0)
+                if (@available(macOS 26.0, *)) {
+                    fx_denoised_scaler = nil;
+                }
+#endif
                 fx_use_spatial_cascade = false;
                 return;
             }
@@ -495,23 +647,53 @@ struct MetalRenderer::Impl {
             return [device newTextureWithDescriptor:d];
         };
 
-        fx_color_tex = makeTexWH(
-            in_w, in_h, MTLPixelFormatRGBA16Float,
-            MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_scaler.colorTextureUsage
-        );
-        fx_depth_tex = makeTexWH(
-            in_w, in_h, MTLPixelFormatDepth32Float,
-            MTLTextureUsageRenderTarget | fx_scaler.depthTextureUsage
-        );
-        fx_motion_tex = makeTexWH(
-            in_w, in_h, MTLPixelFormatRG16Float,
-            MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_scaler.motionTextureUsage
-        );
+        MTLTextureUsage u_color = MTLTextureUsageShaderRead;
+        MTLTextureUsage u_depth = MTLTextureUsageRenderTarget;
+        MTLTextureUsage u_motion = MTLTextureUsageShaderWrite;
+        MTLTextureUsage u_out = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            if (fx_using_denoised_scaler && fx_denoised_scaler != nil) {
+                u_color  |= fx_denoised_scaler.colorTextureUsage;
+                u_depth  |= fx_denoised_scaler.depthTextureUsage;
+                u_motion |= fx_denoised_scaler.motionTextureUsage;
+                u_out    |= fx_denoised_scaler.outputTextureUsage;
+
+                fx_diff_alb_tex = makeTexWH(
+                    in_w, in_h, MTLPixelFormatRGBA16Float,
+                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_denoised_scaler.diffuseAlbedoTextureUsage
+                );
+                fx_spec_alb_tex = makeTexWH(
+                    in_w, in_h, MTLPixelFormatRGBA16Float,
+                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_denoised_scaler.specularAlbedoTextureUsage
+                );
+                fx_normal_tex = makeTexWH(
+                    in_w, in_h, MTLPixelFormatRGBA16Float,
+                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_denoised_scaler.normalTextureUsage
+                );
+                fx_rough_tex = makeTexWH(
+                    in_w, in_h, MTLPixelFormatR16Float,
+                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_denoised_scaler.roughnessTextureUsage
+                );
+            }
+        }
+#endif
+        if (!fx_using_denoised_scaler && fx_scaler != nil) {
+            u_color  |= fx_scaler.colorTextureUsage;
+            u_depth  |= fx_scaler.depthTextureUsage;
+            u_motion |= fx_scaler.motionTextureUsage;
+            u_out    |= fx_scaler.outputTextureUsage;
+        }
+
+        fx_color_tex = makeTexWH(in_w, in_h, MTLPixelFormatRGBA16Float, u_color | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        fx_neural_tex = makeTexWH(in_w, in_h, MTLPixelFormatRGBA16Float, u_color | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+        fx_depth_tex = makeTexWH(in_w, in_h, MTLPixelFormatDepth32Float, u_depth);
+        fx_motion_tex = makeTexWH(in_w, in_h, MTLPixelFormatRG16Float, u_motion | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
         if (fx_use_spatial_cascade) {
             fx_mid_tex = makeTexWH(
                 fx_mid_w, fx_mid_h, MTLPixelFormatRGBA16Float,
-                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
-                fx_scaler.outputTextureUsage | fx_spatial_scaler.colorTextureUsage
+                u_out | fx_spatial_scaler.colorTextureUsage
             );
             fx_output_tex = makeTexWH(
                 width, height, MTLPixelFormatRGBA16Float,
@@ -520,7 +702,7 @@ struct MetalRenderer::Impl {
         } else {
             fx_output_tex = makeTexWH(
                 width, height, MTLPixelFormatRGBA16Float,
-                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fx_scaler.outputTextureUsage
+                u_out
             );
         }
         fx_needs_reset = true;
@@ -574,8 +756,13 @@ struct MetalRenderer::Impl {
             ((present_target_tex.usage & req_usage) == req_usage);
         id<MTLTexture> effective_present_tex = can_direct_present ? present_target_tex : out_tex;
 
-        const bool can_try_metalfx = req_metalfx && supports_metalfx && (settings.restir_mode != ReSTIRMode::OFF);
-        const float clamped_scale = can_try_metalfx ? std::clamp(active_scale, 0.25f, 1.0f) : 1.0f;
+        bool want_metalfx_denoised = false;
+        bool want_neural_rr = false;
+        resolveDenoiserFlags(settings, req_metalfx, want_metalfx_denoised, want_neural_rr);
+
+        const bool want_metalfx_stage = req_metalfx || want_metalfx_denoised;
+        const bool can_try_metalfx = want_metalfx_stage && supports_metalfx && (settings.restir_mode != ReSTIRMode::OFF);
+        const float clamped_scale = (can_try_metalfx && req_metalfx) ? std::clamp(active_scale, 0.25f, 1.0f) : 1.0f;
         const int render_w = can_try_metalfx
             ? std::max(64, static_cast<int>(std::lround(static_cast<double>(width) * clamped_scale)))
             : width;
@@ -584,9 +771,14 @@ struct MetalRenderer::Impl {
             : height;
 
         if (can_try_metalfx) {
-            ensureMetalFXForInputSize(render_w, render_h);
+            ensureMetalFXForInputSize(render_w, render_h, want_metalfx_denoised);
         }
-        const bool use_metalfx = can_try_metalfx && (fx_scaler != nil);
+        const bool has_any_scaler = (fx_scaler != nil)
+#if defined(__MAC_26_0)
+            || (fx_using_denoised_scaler && fx_denoised_scaler != nil)
+#endif
+            ;
+        const bool use_metalfx = can_try_metalfx && has_any_scaler;
 
         // If internal resolution changed in ReSTIR, drop stale ReSTIR history to avoid mismatched coordinates
         if (has_prev_frame && (prev_render_w != static_cast<uint32_t>(render_w) ||
@@ -603,7 +795,7 @@ struct MetalRenderer::Impl {
             const GPUUniforms uniforms = buildUniforms(
                 cam, settings, width, height, accum_idx,
                 static_cast<uint32_t>(std::max(1, settings.spp_per_frame)),
-                rng_frame_counter++, 0.0f, 0.0f, false, false
+                rng_frame_counter++, 0.0f, 0.0f, false, false, false
             );
 
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
@@ -612,7 +804,7 @@ struct MetalRenderer::Impl {
             [enc setTexture:scene_tex_array atIndex:1];
             [enc setTexture:env_tex atIndex:2];
             [enc setTexture:caustic_tex atIndex:3];
-            bindRaytracingScene(enc, uniforms);
+            bindRaytracingScene(enc, uniforms, ift_brute_force);
             [enc dispatchThreads:outGrid threadsPerThreadgroup:tg2D];
             [enc endEncoding];
 
@@ -654,13 +846,17 @@ struct MetalRenderer::Impl {
         id<MTLBuffer> last_gbuf_curr = gbuffer_buf[gbuf_curr_idx];
 
         id<MTLTexture> active_color_tex = use_metalfx ? fx_color_tex : raw_hdr_tex;
+        id<MTLTexture> dst_neural_tex = use_metalfx ? fx_neural_tex : raw_neural_tex;
+        id<MTLTexture> resolved_color_tex = (want_neural_rr && dst_neural_tex != nil && neural_reconstruct_pipeline != nil)
+            ? dst_neural_tex
+            : active_color_tex;
         id<MTLTexture> active_motion_tex = (use_metalfx && fx_motion_tex != nil) ? fx_motion_tex : raw_hdr_tex;
 
         for (uint32_t sub = 0u; sub < spp; ++sub) {
             const uint32_t accum_idx = settings.enable_accumulation ? (frame_index * spp + sub) : sub;
             const GPUUniforms uniforms = buildUniforms(
                 cam, settings, render_w, render_h, accum_idx, 1u,
-                rng_frame_counter++, jx, jy, use_metalfx, use_metalfx
+                rng_frame_counter++, jx, jy, use_metalfx, use_metalfx, want_neural_rr
             );
             last_uniforms = uniforms;
 
@@ -675,7 +871,7 @@ struct MetalRenderer::Impl {
                 [enc setTexture:scene_tex_array atIndex:1];
                 [enc setTexture:env_tex atIndex:2];
                 [enc setTexture:active_motion_tex atIndex:4];
-                bindRaytracingScene(enc, uniforms);
+                bindRaytracingScene(enc, uniforms, ift_restir_init);
                 [enc setBuffer:gbuf_curr offset:0 atIndex:15];
                 [enc setBuffer:gbuf_prev offset:0 atIndex:16];
                 [enc setBuffer:init_reservoir_buf offset:0 atIndex:17];
@@ -719,7 +915,7 @@ struct MetalRenderer::Impl {
                 [enc setComputePipelineState:restir_direct_shade_pipeline];
                 [enc setTexture:active_color_tex atIndex:0];
                 [enc setTexture:caustic_tex atIndex:3];
-                bindRaytracingScene(enc, uniforms);
+                bindRaytracingScene(enc, uniforms, ift_restir_direct);
                 [enc setBuffer:gbuf_curr offset:0 atIndex:15];
                 [enc setBuffer:init_reservoir_buf offset:0 atIndex:17];
                 [enc setBuffer:temp_reservoir_buf offset:0 atIndex:19];
@@ -753,7 +949,7 @@ struct MetalRenderer::Impl {
                     [enc setTexture:scene_tex_array atIndex:1];
                     [enc setTexture:env_tex atIndex:2];
                     [enc setTexture:caustic_tex atIndex:3];
-                    bindRaytracingScene(enc, uniforms);
+                    bindRaytracingScene(enc, uniforms, ift_wf_glossy);
                     [enc setBuffer:gbuf_curr offset:0 atIndex:15];
                     [enc setBuffer:wf_counters_buf offset:0 atIndex:21];
                     [enc setBuffer:glossy_queue_buf offset:0 atIndex:22];
@@ -766,6 +962,7 @@ struct MetalRenderer::Impl {
                                            indirectBufferOffset:0
                                           threadsPerThreadgroup:wfTg];
 
+                    [enc setIntersectionFunctionTable:ift_wf_glass atBufferIndex:27];
                     [enc setComputePipelineState:wf_glass_pipeline];
                     [enc dispatchThreadgroupsWithIndirectBuffer:wf_indirect_args_buf
                                            indirectBufferOffset:16
@@ -788,12 +985,29 @@ struct MetalRenderer::Impl {
                 }
             }
 
+            // Optional Shader Tensor Neural Ray-Reconstruction pass (distinct src -> dst texture)
+            if (want_neural_rr && resolved_color_tex != active_color_tex) {
+                id<MTLComputeCommandEncoder> nenc = [cmd computeCommandEncoder];
+                [nenc setComputePipelineState:neural_reconstruct_pipeline];
+                [nenc setTexture:active_color_tex atIndex:0];
+                [nenc setTexture:resolved_color_tex atIndex:1];
+                [nenc setBytes:&uniforms length:sizeof(GPUUniforms) atIndex:0];
+                [nenc setBuffer:gbuf_curr offset:0 atIndex:15];
+                const MTLSize nGroups = MTLSizeMake(
+                    static_cast<NSUInteger>((render_w + 7) / 8),
+                    static_cast<NSUInteger>((render_h + 3) / 4),
+                    1
+                );
+                [nenc dispatchThreadgroups:nGroups threadsPerThreadgroup:MTLSizeMake(32, 1, 1)];
+                [nenc endEncoding];
+            }
+
             // If not using MetalFX, accumulate & display each subframe
             if (!use_metalfx) {
                 id<MTLTexture> sub_present_tex = (sub + 1u == spp) ? effective_present_tex : out_tex;
                 id<MTLComputeCommandEncoder> penc = [cmd computeCommandEncoder];
                 [penc setComputePipelineState:present_accum_pipeline];
-                [penc setTexture:raw_hdr_tex atIndex:0];
+                [penc setTexture:resolved_color_tex atIndex:0];
                 [penc setTexture:accum_tex atIndex:1];
                 [penc setTexture:sub_present_tex atIndex:2];
                 [penc setBytes:&uniforms length:sizeof(GPUUniforms) atIndex:0];
@@ -838,20 +1052,82 @@ struct MetalRenderer::Impl {
             [renc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [renc endEncoding];
 
-            // Configure & encode Apple MTLFXTemporalScaler (+ optional MTLFXSpatialScaler cascade)
-            fx_scaler.colorTexture = fx_color_tex;
-            fx_scaler.depthTexture = fx_depth_tex;
-            fx_scaler.motionTexture = fx_motion_tex;
-            fx_scaler.outputTexture = fx_use_spatial_cascade ? fx_mid_tex : fx_output_tex;
-            fx_scaler.inputContentWidth = static_cast<NSUInteger>(render_w);
-            fx_scaler.inputContentHeight = static_cast<NSUInteger>(render_h);
-            fx_scaler.jitterOffsetX = -jx;
-            fx_scaler.jitterOffsetY = -jy;
-            fx_scaler.motionVectorScaleX = 1.0f;
-            fx_scaler.motionVectorScaleY = 1.0f;
-            fx_scaler.depthReversed = NO;
-            fx_scaler.reset = fx_needs_reset ? YES : NO;
-            [fx_scaler encodeToCommandBuffer:cmd];
+            // Configure & encode Apple MTLFXTemporalDenoisedScaler (or fallback MTLFXTemporalScaler) (+ optional Spatial cascade)
+            id<MTLTexture> scaler_out = fx_use_spatial_cascade ? fx_mid_tex : fx_output_tex;
+            if (fx_using_denoised_scaler) {
+#if defined(__MAC_26_0)
+                if (@available(macOS 26.0, *)) {
+                    if (fx_denoised_scaler != nil && extract_denoiser_guides_pipeline != nil) {
+                        id<MTLComputeCommandEncoder> genc = [cmd computeCommandEncoder];
+                        [genc setComputePipelineState:extract_denoiser_guides_pipeline];
+                        [genc setTexture:fx_diff_alb_tex atIndex:0];
+                        [genc setTexture:fx_spec_alb_tex atIndex:1];
+                        [genc setTexture:fx_normal_tex atIndex:2];
+                        [genc setTexture:fx_rough_tex atIndex:3];
+                        [genc setBytes:&last_uniforms length:sizeof(GPUUniforms) atIndex:0];
+                        [genc setBuffer:last_gbuf_curr offset:0 atIndex:15];
+                        [genc dispatchThreads:renderGrid threadsPerThreadgroup:tg2D];
+                        [genc endEncoding];
+
+                        const glm::vec3 R = cam.right;
+                        const glm::vec3 U = cam.up;
+                        const glm::vec3 B = -cam.forward;
+                        const glm::vec3 E = cam.eye;
+                        simd_float4x4 worldToView;
+                        worldToView.columns[0] = simd_make_float4(R.x, U.x, B.x, 0.0f);
+                        worldToView.columns[1] = simd_make_float4(R.y, U.y, B.y, 0.0f);
+                        worldToView.columns[2] = simd_make_float4(R.z, U.z, B.z, 0.0f);
+                        worldToView.columns[3] = simd_make_float4(-glm::dot(R, E), -glm::dot(U, E), -glm::dot(B, E), 1.0f);
+
+                        constexpr float z_near = 0.05f;
+                        constexpr float z_far = 500.0f;
+                        const float fx = 1.0f / std::max(1e-5f, cam.half_width);
+                        const float fy = 1.0f / std::max(1e-5f, cam.half_height);
+                        const float m22 = -z_far / (z_far - z_near);
+                        const float m32 = -(z_far * z_near) / (z_far - z_near);
+                        simd_float4x4 viewToClip;
+                        viewToClip.columns[0] = simd_make_float4(fx,   0.0f, 0.0f,  0.0f);
+                        viewToClip.columns[1] = simd_make_float4(0.0f, fy,   0.0f,  0.0f);
+                        viewToClip.columns[2] = simd_make_float4(0.0f, 0.0f, m22,  -1.0f);
+                        viewToClip.columns[3] = simd_make_float4(0.0f, 0.0f, m32,   0.0f);
+
+                        fx_denoised_scaler.colorTexture = resolved_color_tex;
+                        fx_denoised_scaler.depthTexture = fx_depth_tex;
+                        fx_denoised_scaler.motionTexture = fx_motion_tex;
+                        fx_denoised_scaler.diffuseAlbedoTexture = fx_diff_alb_tex;
+                        fx_denoised_scaler.specularAlbedoTexture = fx_spec_alb_tex;
+                        fx_denoised_scaler.normalTexture = fx_normal_tex;
+                        fx_denoised_scaler.roughnessTexture = fx_rough_tex;
+                        fx_denoised_scaler.exposureTexture = fx_exposure_tex;
+                        fx_denoised_scaler.preExposure = 1.0f;
+                        fx_denoised_scaler.outputTexture = scaler_out;
+                        fx_denoised_scaler.jitterOffsetX = -jx;
+                        fx_denoised_scaler.jitterOffsetY = -jy;
+                        fx_denoised_scaler.motionVectorScaleX = 1.0f;
+                        fx_denoised_scaler.motionVectorScaleY = 1.0f;
+                        fx_denoised_scaler.depthReversed = NO;
+                        fx_denoised_scaler.shouldResetHistory = fx_needs_reset ? YES : NO;
+                        fx_denoised_scaler.worldToViewMatrix = worldToView;
+                        fx_denoised_scaler.viewToClipMatrix = viewToClip;
+                        [fx_denoised_scaler encodeToCommandBuffer:cmd];
+                    }
+                }
+#endif
+            } else if (fx_scaler != nil) {
+                fx_scaler.colorTexture = resolved_color_tex;
+                fx_scaler.depthTexture = fx_depth_tex;
+                fx_scaler.motionTexture = fx_motion_tex;
+                fx_scaler.outputTexture = scaler_out;
+                fx_scaler.inputContentWidth = static_cast<NSUInteger>(render_w);
+                fx_scaler.inputContentHeight = static_cast<NSUInteger>(render_h);
+                fx_scaler.jitterOffsetX = -jx;
+                fx_scaler.jitterOffsetY = -jy;
+                fx_scaler.motionVectorScaleX = 1.0f;
+                fx_scaler.motionVectorScaleY = 1.0f;
+                fx_scaler.depthReversed = NO;
+                fx_scaler.reset = fx_needs_reset ? YES : NO;
+                [fx_scaler encodeToCommandBuffer:cmd];
+            }
             fx_needs_reset = false;
 
             if (fx_use_spatial_cascade && fx_spatial_scaler != nil) {
@@ -900,7 +1176,28 @@ bool MetalRenderer::initialize(std::string& out_error) {
             return false;
         }
 
+        impl_->caps = GpuHardwareCaps{};
+        for (uint32_t f = 11u; f >= 7u; --f) {
+            if ([impl_->device supportsFamily:static_cast<MTLGPUFamily>(1000u + f)]) {
+                impl_->caps.apple_family = f;
+                break;
+            }
+        }
+        impl_->caps.supports_metal3 = [impl_->device supportsFamily:MTLGPUFamilyMetal3];
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            impl_->caps.supports_metal4 = [impl_->device supportsFamily:MTLGPUFamilyMetal4];
+        }
+#endif
+        impl_->caps.has_hw_raytracing = (impl_->caps.apple_family >= 9u);
+        impl_->caps.has_neural_accelerators = (impl_->caps.apple_family >= 10u);
         impl_->supports_metalfx = [MTLFXTemporalScalerDescriptor supportsDevice:impl_->device];
+        impl_->caps.supports_metalfx = impl_->supports_metalfx;
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            impl_->caps.supports_metalfx_denoiser = [MTLFXTemporalDenoisedScalerDescriptor supportsDevice:impl_->device];
+        }
+#endif
         impl_->queue = [impl_->device newCommandQueue];
         if (!impl_->queue) {
             out_error = "Failed to create MTLCommandQueue.";
@@ -933,21 +1230,67 @@ bool MetalRenderer::initialize(std::string& out_error) {
             return false;
         }
 
-        MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-        if (@available(macOS 15.0, *)) {
-            opts.mathMode = MTLMathModeFast;
+        struct MslCandidate {
+            MTLLanguageVersion ver;
+            uint32_t code;
+            const char* label;
+        };
+        std::vector<MslCandidate> candidates;
+#if defined(__MAC_27_0)
+        if (@available(macOS 27.0, *)) {
+            candidates.push_back({MTLLanguageVersion4_1, 410u, "4.1"});
         }
-#if defined(__MAC_13_0)
-        opts.languageVersion = MTLLanguageVersion3_0;
-#else
-        opts.languageVersion = MTLLanguageVersion2_4;
 #endif
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            candidates.push_back({MTLLanguageVersion4_0, 400u, "4.0"});
+        }
+#endif
+#if defined(__MAC_15_0)
+        if (@available(macOS 15.0, *)) {
+            candidates.push_back({MTLLanguageVersion3_2, 320u, "3.2"});
+        }
+#endif
+#if defined(__MAC_14_0)
+        if (@available(macOS 14.0, *)) {
+            candidates.push_back({MTLLanguageVersion3_1, 310u, "3.1"});
+        }
+#endif
+#if defined(__MAC_13_0)
+        candidates.push_back({MTLLanguageVersion3_0, 300u, "3.0"});
+#endif
+        candidates.push_back({MTLLanguageVersion2_4, 240u, "2.4"});
 
         NSError* err = nil;
-        const auto t0 = std::chrono::steady_clock::now();
-        impl_->library = [impl_->device newLibraryWithSource:nsSource options:opts error:&err];
-        const auto t1 = std::chrono::steady_clock::now();
-        const double compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        double compile_ms = 0.0;
+        for (const MslCandidate& cand : candidates) {
+            MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+            opts.languageVersion = cand.ver;
+            if (@available(macOS 15.0, *)) {
+                opts.mathMode = MTLMathModeFast;
+            }
+            opts.preprocessorMacros = @{
+                @"GPU_APPLE_FAMILY": @(impl_->caps.apple_family),
+                @"GPU_HAS_METAL4": @(impl_->caps.supports_metal4 ? 1 : 0),
+                @"GPU_HAS_HW_RT": @(impl_->caps.has_hw_raytracing ? 1 : 0),
+                @"GPU_HAS_NEURAL_ACCEL": @(impl_->caps.has_neural_accelerators ? 1 : 0),
+                @"GPU_MSL_VERSION": @(cand.code)
+            };
+
+            NSError* tryErr = nil;
+            const auto t0 = std::chrono::steady_clock::now();
+            id<MTLLibrary> lib = [impl_->device newLibraryWithSource:nsSource options:opts error:&tryErr];
+            const auto t1 = std::chrono::steady_clock::now();
+            if (lib) {
+                impl_->library = lib;
+                impl_->caps.msl_version_code = cand.code;
+                impl_->caps.msl_version_str = cand.label;
+                compile_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                err = tryErr;
+                break;
+            }
+            err = tryErr;
+        }
 
         if (!impl_->library) {
             out_error = std::string("Metal shader compile failed: ") +
@@ -959,34 +1302,68 @@ bool MetalRenderer::initialize(std::string& out_error) {
                       << [[err localizedDescription] UTF8String] << "\n";
         }
 
-        auto buildPSO = [&](NSString* fnName, __strong id<MTLComputePipelineState>& outPSO) -> bool {
+        impl_->isect_sphere_fn = [impl_->library newFunctionWithName:@"unitSphereIsect"];
+        impl_->isect_box_fn = [impl_->library newFunctionWithName:@"unitBoxIsect"];
+        impl_->isect_quad_fn = [impl_->library newFunctionWithName:@"unitQuadIsect"];
+        if (!impl_->isect_sphere_fn || !impl_->isect_box_fn || !impl_->isect_quad_fn) {
+            out_error = "Missing canonical BBox intersection function(s) in Metal library.";
+            return false;
+        }
+
+        auto buildPSO = [&](NSString* fnName,
+                            __strong id<MTLComputePipelineState>& outPSO,
+                            __strong id<MTLIntersectionFunctionTable>* outIFT) -> bool {
             id<MTLFunction> fn = [impl_->library newFunctionWithName:fnName];
             if (!fn) {
                 out_error = std::string("Missing Metal kernel: ") + [fnName UTF8String];
                 return false;
             }
             NSError* psoErr = nil;
-            outPSO = [impl_->device newComputePipelineStateWithFunction:fn error:&psoErr];
+            if (outIFT != nullptr) {
+                MTLComputePipelineDescriptor* desc = [[MTLComputePipelineDescriptor alloc] init];
+                desc.computeFunction = fn;
+                MTLLinkedFunctions* lf = [MTLLinkedFunctions linkedFunctions];
+                lf.functions = @[impl_->isect_sphere_fn, impl_->isect_box_fn, impl_->isect_quad_fn];
+                desc.linkedFunctions = lf;
+                outPSO = [impl_->device newComputePipelineStateWithDescriptor:desc
+                                                                      options:MTLPipelineOptionNone
+                                                                   reflection:nil
+                                                                        error:&psoErr];
+            } else {
+                outPSO = [impl_->device newComputePipelineStateWithFunction:fn error:&psoErr];
+            }
             if (!outPSO) {
                 out_error = std::string("Pipeline creation failed for ") + [fnName UTF8String] + ": " +
                             (psoErr ? [[psoErr localizedDescription] UTF8String] : "unknown");
                 return false;
             }
+            if (outIFT != nullptr) {
+                MTLIntersectionFunctionTableDescriptor* iftDesc =
+                    [MTLIntersectionFunctionTableDescriptor intersectionFunctionTableDescriptor];
+                iftDesc.functionCount = 3;
+                id<MTLIntersectionFunctionTable> ift = [outPSO newIntersectionFunctionTableWithDescriptor:iftDesc];
+                [ift setFunction:[outPSO functionHandleWithFunction:impl_->isect_sphere_fn] atIndex:0];
+                [ift setFunction:[outPSO functionHandleWithFunction:impl_->isect_box_fn] atIndex:1];
+                [ift setFunction:[outPSO functionHandleWithFunction:impl_->isect_quad_fn] atIndex:2];
+                *outIFT = ift;
+            }
             return true;
         };
 
-        if (!buildPSO(@"raytraceKernel", impl_->brute_force_pipeline) ||
-            !buildPSO(@"restirInitKernel", impl_->restir_init_pipeline) ||
-            !buildPSO(@"restirTemporalKernel", impl_->restir_temp_pipeline) ||
-            !buildPSO(@"restirSpatialKernel", impl_->restir_spatial_pipeline) ||
-            !buildPSO(@"restirDirectShadeKernel", impl_->restir_direct_shade_pipeline) ||
-            !buildPSO(@"wfBuildIndirectArgsKernel", impl_->wf_build_indirect_args_pipeline) ||
-            !buildPSO(@"wavefrontGlossyKernel", impl_->wf_glossy_pipeline) ||
-            !buildPSO(@"wavefrontGlassKernel", impl_->wf_glass_pipeline) ||
-            !buildPSO(@"wfResolveGlassKernel", impl_->wf_resolve_glass_pipeline) ||
-            !buildPSO(@"presentAccumKernel", impl_->present_accum_pipeline) ||
-            !buildPSO(@"presentTonemapKernel", impl_->present_tonemap_pipeline) ||
-            !buildPSO(@"hudOverlayKernel", impl_->hud_overlay_pipeline)) {
+        if (!buildPSO(@"raytraceKernel", impl_->brute_force_pipeline, &impl_->ift_brute_force) ||
+            !buildPSO(@"restirInitKernel", impl_->restir_init_pipeline, &impl_->ift_restir_init) ||
+            !buildPSO(@"restirTemporalKernel", impl_->restir_temp_pipeline, nullptr) ||
+            !buildPSO(@"restirSpatialKernel", impl_->restir_spatial_pipeline, nullptr) ||
+            !buildPSO(@"restirDirectShadeKernel", impl_->restir_direct_shade_pipeline, &impl_->ift_restir_direct) ||
+            !buildPSO(@"wfBuildIndirectArgsKernel", impl_->wf_build_indirect_args_pipeline, nullptr) ||
+            !buildPSO(@"wavefrontGlossyKernel", impl_->wf_glossy_pipeline, &impl_->ift_wf_glossy) ||
+            !buildPSO(@"wavefrontGlassKernel", impl_->wf_glass_pipeline, &impl_->ift_wf_glass) ||
+            !buildPSO(@"wfResolveGlassKernel", impl_->wf_resolve_glass_pipeline, nullptr) ||
+            !buildPSO(@"extractDenoiseGuidesKernel", impl_->extract_denoiser_guides_pipeline, nullptr) ||
+            !buildPSO(@"neuralRayReconstructKernel", impl_->neural_reconstruct_pipeline, nullptr) ||
+            !buildPSO(@"presentAccumKernel", impl_->present_accum_pipeline, nullptr) ||
+            !buildPSO(@"presentTonemapKernel", impl_->present_tonemap_pipeline, nullptr) ||
+            !buildPSO(@"hudOverlayKernel", impl_->hud_overlay_pipeline, nullptr)) {
             return false;
         }
 
@@ -1014,8 +1391,13 @@ bool MetalRenderer::initialize(std::string& out_error) {
         impl_->depth_state = [impl_->device newDepthStencilStateWithDescriptor:dsd];
 
         std::cout << "[MetalRenderer] Device: " << deviceName()
-                  << " | MetalRT=ON MetalFX=" << (impl_->supports_metalfx ? "ON" : "OFF")
-                  << " | Runtime MSL compiled (" << metal_path << ") in " << compile_ms
+                  << " (Apple" << impl_->caps.apple_family << ")"
+                  << " | Metal4=" << (impl_->caps.supports_metal4 ? "ON" : "OFF")
+                  << " HW-RT=" << (impl_->caps.has_hw_raytracing ? "ON" : "OFF")
+                  << " NeuralAccel=" << (impl_->caps.has_neural_accelerators ? "ON" : "OFF")
+                  << " MetalFX=" << (impl_->supports_metalfx ? "ON" : "OFF")
+                  << " MetalFX-Denoiser=" << (impl_->caps.supports_metalfx_denoiser ? "ON" : "OFF")
+                  << " | MSL " << impl_->caps.msl_version_str << " (" << metal_path << ") in " << compile_ms
                   << " ms | maxThreadsPerGroup(init=" << impl_->restir_init_pipeline.maxTotalThreadsPerThreadgroup
                   << ", direct=" << impl_->restir_direct_shade_pipeline.maxTotalThreadsPerThreadgroup
                   << ", wfGlossy=" << impl_->wf_glossy_pipeline.maxTotalThreadsPerThreadgroup
@@ -1039,6 +1421,7 @@ void MetalRenderer::uploadScene(const Scene& scene) {
         // 1. Private scene buffers
         impl_->objects_buf = makePrivateBuffer(impl_->device, blit, staging_keepalive, packed.objects, total_bytes);
         impl_->analytic_obj_indices_buf = makePrivateBuffer(impl_->device, blit, staging_keepalive, packed.analytic_object_indices, total_bytes);
+        impl_->analytic_emitter_indices_buf = makePrivateBuffer(impl_->device, blit, staging_keepalive, packed.analytic_emitter_indices, total_bytes);
         impl_->analytic_glass_indices_buf = makePrivateBuffer(impl_->device, blit, staging_keepalive, packed.analytic_glass_indices, total_bytes);
         impl_->instance_to_obj_buf = makePrivateBuffer(impl_->device, blit, staging_keepalive, packed.instance_to_obj, total_bytes);
         impl_->tri_shading_buf = makePrivateBuffer(impl_->device, blit, staging_keepalive, packed.tri_shading, total_bytes);
@@ -1232,7 +1615,7 @@ void MetalRenderer::uploadScene(const Scene& scene) {
 
         if (impl_->has_tlas_meshes) {
             NSMutableArray<id<MTLAccelerationStructure>>* blasArray =
-                [NSMutableArray arrayWithCapacity:packed.unique_meshes.size()];
+                [NSMutableArray arrayWithCapacity:packed.unique_meshes.size() + 3u];
 
             for (const GPUMeshUploadRange& um : packed.unique_meshes) {
                 MTLAccelerationStructureTriangleGeometryDescriptor* geom =
@@ -1264,6 +1647,44 @@ void MetalRenderer::uploadScene(const Scene& scene) {
                 total_bytes += sizes.accelerationStructureSize;
             }
 
+            auto appendCanonicalBBoxBLAS = [&](const MTLPackedFloat3& bmin, const MTLPackedFloat3& bmax) {
+                MTLAxisAlignedBoundingBox aabb;
+                aabb.min = bmin;
+                aabb.max = bmax;
+                id<MTLBuffer> bbBuf = [impl_->device newBufferWithBytes:&aabb length:sizeof(aabb) options:MTLResourceStorageModeShared];
+                rt_keepalive.push_back(bbBuf);
+
+                MTLAccelerationStructureBoundingBoxGeometryDescriptor* bbGeom =
+                    [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
+                bbGeom.boundingBoxBuffer = bbBuf;
+                bbGeom.boundingBoxBufferOffset = 0;
+                bbGeom.boundingBoxStride = sizeof(MTLAxisAlignedBoundingBox);
+                bbGeom.boundingBoxCount = 1;
+                bbGeom.opaque = NO;
+
+                MTLPrimitiveAccelerationStructureDescriptor* blasDesc =
+                    [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                blasDesc.geometryDescriptors = @[bbGeom];
+
+                MTLAccelerationStructureSizes sizes = [impl_->device accelerationStructureSizesWithDescriptor:blasDesc];
+                id<MTLAccelerationStructure> blas =
+                    [impl_->device newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+                id<MTLBuffer> scratch =
+                    [impl_->device newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 16u)
+                                               options:MTLResourceStorageModePrivate];
+                [accEnc buildAccelerationStructure:blas descriptor:blasDesc scratchBuffer:scratch scratchBufferOffset:0];
+                rt_keepalive.push_back(scratch);
+                [blasArray addObject:blas];
+                impl_->blas_list.push_back(blas);
+                total_bytes += sizes.accelerationStructureSize;
+            };
+            appendCanonicalBBoxBLAS(MTLPackedFloat3Make(-1.001f, -1.001f, -1.001f),
+                                    MTLPackedFloat3Make( 1.001f,  1.001f,  1.001f)); // 0: Unit Sphere
+            appendCanonicalBBoxBLAS(MTLPackedFloat3Make(-1.001f, -1.001f, -1.001f),
+                                    MTLPackedFloat3Make( 1.001f,  1.001f,  1.001f)); // 1: Unit Box
+            appendCanonicalBBoxBLAS(MTLPackedFloat3Make(-0.002f, -0.002f, -0.002f),
+                                    MTLPackedFloat3Make( 1.002f,  1.002f,  0.002f)); // 2: Unit Quad
+
             const size_t inst_count = packed.mesh_instances.size();
             id<MTLBuffer> instBuf = [impl_->device newBufferWithLength:inst_count * sizeof(MTLAccelerationStructureInstanceDescriptor)
                                                               options:MTLResourceStorageModeShared];
@@ -1275,10 +1696,12 @@ void MetalRenderer::uploadScene(const Scene& scene) {
                 dst.transformationMatrix.columns[1] = MTLPackedFloat3Make(src.transform[1][0], src.transform[1][1], src.transform[1][2]);
                 dst.transformationMatrix.columns[2] = MTLPackedFloat3Make(src.transform[2][0], src.transform[2][1], src.transform[2][2]);
                 dst.transformationMatrix.columns[3] = MTLPackedFloat3Make(src.transform[3][0], src.transform[3][1], src.transform[3][2]);
-                dst.options = MTLAccelerationStructureInstanceOptionDisableTriangleCulling |
-                              MTLAccelerationStructureInstanceOptionOpaque;
+                dst.options = (src.is_analytic_bbox != 0u)
+                    ? MTLAccelerationStructureInstanceOptionNone
+                    : (MTLAccelerationStructureInstanceOptionDisableTriangleCulling |
+                       MTLAccelerationStructureInstanceOptionOpaque);
                 dst.mask = src.rt_mask;
-                dst.intersectionFunctionTableOffset = 0u;
+                dst.intersectionFunctionTableOffset = src.ift_offset;
                 dst.accelerationStructureIndex = src.mesh_idx;
             }
             rt_keepalive.push_back(instBuf);
@@ -1358,6 +1781,7 @@ void MetalRenderer::uploadScene(const Scene& scene) {
         impl_->scene_gpu_bytes = total_bytes;
         impl_->num_analytic_bounded = packed.num_analytic_bounded;
         impl_->num_analytic_infinite = packed.num_analytic_infinite;
+        impl_->num_analytic_emitters = static_cast<uint32_t>(packed.analytic_emitter_indices.size());
         impl_->num_lights = static_cast<uint32_t>(packed.lights.size());
         impl_->num_mesh_media = static_cast<uint32_t>(packed.mesh_media.size());
         impl_->num_blob_media = static_cast<uint32_t>(packed.blob_media.size());
@@ -1432,7 +1856,7 @@ void MetalRenderer::updateDynamicScene(const GPUSceneData& dyn_packed) {
         if (impl_->has_tlas_meshes && !dyn_packed.mesh_instances.empty() && impl_->blas_ns_array != nil) {
             const size_t ic = dyn_packed.mesh_instances.size();
             const size_t ibytes = ic * sizeof(MTLAccelerationStructureInstanceDescriptor);
-            if (!impl_->dyn_inst_buf[slot] || [impl_->dyn_inst_buf[slot] length] < ibytes) {
+                if (!impl_->dyn_inst_buf[slot] || [impl_->dyn_inst_buf[slot] length] < ibytes) {
                 impl_->dyn_inst_buf[slot] = [impl_->device newBufferWithLength:ibytes options:MTLResourceStorageModeShared];
             }
             auto* instPtr = static_cast<MTLAccelerationStructureInstanceDescriptor*>([impl_->dyn_inst_buf[slot] contents]);
@@ -1443,10 +1867,12 @@ void MetalRenderer::updateDynamicScene(const GPUSceneData& dyn_packed) {
                 dst.transformationMatrix.columns[1] = MTLPackedFloat3Make(src.transform[1][0], src.transform[1][1], src.transform[1][2]);
                 dst.transformationMatrix.columns[2] = MTLPackedFloat3Make(src.transform[2][0], src.transform[2][1], src.transform[2][2]);
                 dst.transformationMatrix.columns[3] = MTLPackedFloat3Make(src.transform[3][0], src.transform[3][1], src.transform[3][2]);
-                dst.options = MTLAccelerationStructureInstanceOptionDisableTriangleCulling |
-                              MTLAccelerationStructureInstanceOptionOpaque;
+                dst.options = (src.is_analytic_bbox != 0u)
+                    ? MTLAccelerationStructureInstanceOptionNone
+                    : (MTLAccelerationStructureInstanceOptionDisableTriangleCulling |
+                       MTLAccelerationStructureInstanceOptionOpaque);
                 dst.mask = src.rt_mask;
-                dst.intersectionFunctionTableOffset = 0u;
+                dst.intersectionFunctionTableOffset = src.ift_offset;
                 dst.accelerationStructureIndex = src.mesh_idx;
             }
 
@@ -1499,15 +1925,26 @@ void MetalRenderer::resize(int width, int height) {
         impl_->width = w;
         impl_->height = h;
         impl_->fx_scaler = nil;
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            impl_->fx_denoised_scaler = nil;
+        }
+#endif
         impl_->fx_spatial_scaler = nil;
         impl_->fx_use_spatial_cascade = false;
+        impl_->fx_using_denoised_scaler = false;
         impl_->fx_in_w = 0;
         impl_->fx_in_h = 0;
         impl_->fx_mid_w = 0;
         impl_->fx_mid_h = 0;
         impl_->fx_color_tex = nil;
+        impl_->fx_neural_tex = nil;
         impl_->fx_depth_tex = nil;
         impl_->fx_motion_tex = nil;
+        impl_->fx_diff_alb_tex = nil;
+        impl_->fx_spec_alb_tex = nil;
+        impl_->fx_normal_tex = nil;
+        impl_->fx_rough_tex = nil;
         impl_->fx_mid_tex = nil;
         impl_->fx_output_tex = nil;
 
@@ -1523,6 +1960,7 @@ void MetalRenderer::resize(int width, int height) {
         };
 
         impl_->raw_hdr_tex = makeTex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLStorageModePrivate);
+        impl_->raw_neural_tex = makeTex(MTLPixelFormatRGBA16Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLStorageModePrivate);
         impl_->accum_tex = makeTex(MTLPixelFormatRGBA32Float, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLStorageModePrivate);
         impl_->out_tex = makeTex(MTLPixelFormatBGRA8Unorm, MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, MTLStorageModeShared);
 
@@ -1558,6 +1996,7 @@ int MetalRenderer::width() const { return impl_->width; }
 int MetalRenderer::height() const { return impl_->height; }
 bool MetalRenderer::supportsMetalFX() const { return impl_->supports_metalfx; }
 bool MetalRenderer::isUsingSpatialCascade() const { return impl_->fx_use_spatial_cascade; }
+GpuHardwareCaps MetalRenderer::hardwareCaps() const { return impl_->caps; }
 
 std::string MetalRenderer::deviceName() const {
     if (!impl_->device) return "Unknown";

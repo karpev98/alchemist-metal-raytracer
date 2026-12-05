@@ -1184,7 +1184,7 @@ public:
             shard_pool.push_back(bi);
         }
 
-        // 10. Pre-Allocated Bonus Arcane Orbs for `K` shower (12 slots)
+        // 10. Pre-Allocated Bonus Arcane Orbs for `K` shower (160 slots for large dynamic TLAS stress)
         Material orb_mat;
         orb_mat.diffuse = glm::vec3(0.95f, 0.72f, 0.25f);
         orb_mat.specular = glm::vec3(0.95f);
@@ -1193,7 +1193,7 @@ public:
         orb_mat.roughness = 0.05f;
         orb_mat.emission = glm::vec3(0.45f, 0.28f, 0.08f);
 
-        for (int o = 0; o < 12; ++o) {
+        for (int o = 0; o < 160; ++o) {
             int bi = addSphereColliderObj(glm::vec3(0.0f, -500.0f, 0.0f), 0.22f, orb_mat,
                                           BodyMotionType::DYNAMIC, 0.8f, 0.85f, 0.35f);
             bodies[bi].active = false;
@@ -1681,13 +1681,13 @@ public:
 
     void spawnOrbShower() {
         if (orb_pool.empty()) return;
-        for (int k = 0; k < 4; ++k) {
+        for (int k = 0; k < 12; ++k) {
             const int idx = orb_pool[static_cast<size_t>(orb_cursor) % orb_pool.size()];
             ++orb_cursor;
             RigidBody& b = bodies[idx];
-            const float angle = time_sec * 2.1f + static_cast<float>(k) * (0.5f * PI);
+            const float angle = time_sec * 2.1f + static_cast<float>(k) * (2.0f * PI / 12.0f);
             b.active = true;
-            b.pos = b.prev_pos = glm::vec3(1.6f * std::cos(angle), 3.6f + 0.4f * k, 1.6f * std::sin(angle));
+            b.pos = b.prev_pos = glm::vec3(1.6f * std::cos(angle), 3.4f + 0.18f * k, 1.6f * std::sin(angle));
             b.vel = glm::vec3(-1.4f * std::cos(angle), 0.5f, -1.4f * std::sin(angle));
             b.ang_vel = glm::vec3(1.5f, -2.0f, 1.0f);
             b.ttl = 18.0f;
@@ -2141,7 +2141,9 @@ public:
             }
 
             if (b.mesh_inst_idx >= 0 && b.mesh_inst_idx < static_cast<int32_t>(dyn_packed.mesh_instances.size())) {
-                dyn_packed.mesh_instances[b.mesh_inst_idx].transform = curr;
+                GPUMeshInstanceDesc& inst = dyn_packed.mesh_instances[b.mesh_inst_idx];
+                inst.transform = curr * inst.base_local_transform;
+                inst.rt_mask = b.active ? inst.base_rt_mask : 0u;
             }
 
             if (b.light_idx >= 0 && b.light_idx < static_cast<int32_t>(dyn_packed.lights.size())) {

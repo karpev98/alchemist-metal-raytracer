@@ -31,6 +31,32 @@ enum class UpscaleMode : uint32_t {
     OFF     = 2u  // Always 1.0x native resolution without MetalFX
 };
 
+enum class AnalyticRTMode : uint32_t {
+    AUTO = 0u, // Enable unified HW BBox TLAS when Apple9+ HW RT OR >48 bounded analytics
+    ON   = 1u, // Force unified HW BBox TLAS for bounded analytic primitives
+    OFF  = 2u  // Force analytical loop + triangle-only TLAS
+};
+
+enum class DenoiserMode : uint32_t {
+    AUTO    = 0u,
+    METALFX = 1u,
+    NEURAL  = 2u,
+    BOTH    = 3u,
+    OFF     = 4u
+};
+
+struct GpuHardwareCaps {
+    uint32_t apple_family = 7u;
+    bool supports_metal3 = false;
+    bool supports_metal4 = false;
+    bool has_hw_raytracing = false;
+    bool has_neural_accelerators = false;
+    bool supports_metalfx = false;
+    bool supports_metalfx_denoiser = false;
+    uint32_t msl_version_code = 300u;
+    std::string msl_version_str = "3.0";
+};
+
 inline const char* restirModeLabel(ReSTIRMode mode) {
     switch (mode) {
         case ReSTIRMode::OFF:      return "Brute Force";
@@ -47,6 +73,26 @@ inline const char* upscaleModeLabel(UpscaleMode mode) {
         case UpscaleMode::DYNAMIC: return "DYNAMIC";
         case UpscaleMode::METALFX: return "MetalFX";
         case UpscaleMode::OFF:     return "OFF";
+    }
+    return "Unknown";
+}
+
+inline const char* analyticRTModeLabel(AnalyticRTMode mode) {
+    switch (mode) {
+        case AnalyticRTMode::AUTO: return "AUTO";
+        case AnalyticRTMode::ON:   return "ON";
+        case AnalyticRTMode::OFF:  return "OFF";
+    }
+    return "Unknown";
+}
+
+inline const char* denoiserModeLabel(DenoiserMode mode) {
+    switch (mode) {
+        case DenoiserMode::AUTO:    return "AUTO";
+        case DenoiserMode::METALFX: return "MetalFX";
+        case DenoiserMode::NEURAL:  return "Neural";
+        case DenoiserMode::BOTH:    return "Both";
+        case DenoiserMode::OFF:     return "OFF";
     }
     return "Unknown";
 }
@@ -128,6 +174,8 @@ struct RenderSettings {
 
     bool enable_perceptual_foveation = true;
     bool enable_low_latency_motion = true;
+    AnalyticRTMode analytic_rt_mode = AnalyticRTMode::AUTO;
+    DenoiserMode denoiser_mode = DenoiserMode::AUTO;
     glm::vec2 gaze_uv{0.5f, 0.5f};
     bool in_motion = false;
 };
@@ -152,6 +200,7 @@ public:
     int height() const;
     bool supportsMetalFX() const;
     bool isUsingSpatialCascade() const;
+    GpuHardwareCaps hardwareCaps() const;
     std::string deviceName() const;
     size_t sceneGPUMemoryBytes() const;
 

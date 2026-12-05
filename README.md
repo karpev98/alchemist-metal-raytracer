@@ -25,6 +25,16 @@ A hybrid physically based **C++17 CPU path/photon tracer** (`raytracer`) and **A
 | :---: | :---: |
 | ![ReSTIR 1 spp Comparison](renders/comp_restir_1spp_naive_vs_full.png) | ![Alchemist's Sanctum Trial Live 720p](renders/game_collision_fix_720p.png) |
 
+### Apple Silicon Hardware-Adaptive Pipeline (M1–M5+)
+
+At startup, `MetalRenderer::initialize` probes Apple GPU family capabilities (`Apple7` M1 through `Apple11` M6+), Metal 3/4 availability, `MTLFXTemporalDenoisedScaler` support, and compiles `code/gpu/Raytracer.metal` at the highest supported MSL version (`MTLLanguageVersion4_1` → `4_0` → `3_2` → `3_1` → `3_0` → `2_4`, with `MTLMathModeFast` and `GPU_*` capability macros).
+
+| Subsystem | M1 / M2 (`Apple7`–`Apple8`) | M3 / M4 (`Apple9`, HW RT) | M5+ (`Apple10+`, HW RT + Neural Accel) | Manual Override |
+| :--- | :--- | :--- | :--- | :--- |
+| **MSL & Math Mode** | Highest compiling MSL (up to `4.1` on macOS 26+) | Highest compiling MSL (up to `4.1`) | Highest compiling MSL (up to `4.1`) + tensor ops | Runtime automatic cascade |
+| **Analytic Primitives (`AnalyticRTMode::AUTO`)** | Shader loop for `<= 48` analytics; unified HW BBox TLAS + IFT (`unitSphereIsect`, `unitBoxIsect`, `unitQuadIsect`) above `48` | Unified HW BBox TLAS + `MTLIntersectionFunctionTable` always enabled | Unified HW BBox TLAS + `MTLIntersectionFunctionTable` always enabled | `--analytic-rt <auto\|on\|off>` / `Y` key |
+| **Denoising (`DenoiserMode::AUTO`)** | `MTLFXTemporalDenoisedScaler` when available (else `NEURAL` fallback in `1 spp` motion) | `MTLFXTemporalDenoisedScaler` (or `NEURAL` fallback if unavailable) | **`BOTH`**: inline `mpp::tensor_ops::matmul2d` Shader Tensor neural RR + `MTLFXTemporalDenoisedScaler` | `--denoiser <auto\|metalfx\|neural\|both\|off>` / `I` key |
+
 ---
 
 ## Repository Layout
@@ -108,6 +118,7 @@ cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j10
 | `O` / `F` / `-` / `=` | Toggle Thin-Lens DoF / Autofocus center pixel (static + physics bodies) / Decrease or increase aperture radius |
 | `V` / `T` / `R` | Toggle Volumes / Progressive Accumulation / Reset camera or restart game wave |
 | `L` / `M` | Toggle `FovLOD` (Perceptual + 3D Distance Budgeting) / `LowLat` (Motion Reflex) |
+| `Y` / `I` | Cycle `AnalyticRTMode` (`AUTO` / `HW-BBox` / `ShaderLoop`) / Cycle `DenoiserMode` (`AUTO` / `MetalFX-Denoised` / `Neural-Tensor` / `Both` / `OFF`) |
 | `P` | Save screenshot PNG to `renders/gpu_capture.png` |
 
 ---
@@ -158,6 +169,8 @@ Usage: ./build/raytracer_gpu [options]
   --render-scale <f>     Internal render scale in [0.25, 1.0] (default: 0.25)
   --perceptual <on|off>  Perceptual contrast foveation + 3D distance budgeting (default: on)
   --low-latency <on|off> Low-latency motion reflex + 1-frame queue cap (default: on)
+  --analytic-rt <auto|on|off> HW BBox TLAS for analytic shapes (default: auto)
+  --denoiser <auto|metalfx|neural|both|off> Denoiser pipeline (default: auto)
   --dof <on|off>         Enable Thin-Lens DoF (default: scene-dependent)
   --motion-sim           Simulate continuous camera motion in --headless mode
   --game                 Start GUI directly in Scene 9 ('alchemist_game') Game Mode

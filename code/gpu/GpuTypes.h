@@ -58,9 +58,12 @@ constant uint GPU_GBUF_FLAG_PURE_EMISSIVE = 1u << 3;
 constant uint GPU_GBUF_FLAG_FRONT_FACE    = 1u << 4;
 constant uint GPU_GBUF_FLAG_CUSTOM_AMB    = 1u << 5;
 
-constant uint GPU_RT_MASK_OPAQUE_CAUSTIC = 0x01u;
-constant uint GPU_RT_MASK_TRANS_GLASS    = 0x02u;
-constant uint GPU_RT_MASK_MESH_MEDIUM    = 0x04u;
+constant uint GPU_RT_MASK_OPAQUE_CAUSTIC   = 0x01u;
+constant uint GPU_RT_MASK_TRANS_GLASS      = 0x02u;
+constant uint GPU_RT_MASK_MESH_MEDIUM      = 0x04u;
+constant uint GPU_RT_MASK_ANALYTIC_OPAQUE  = 0x08u;
+constant uint GPU_RT_MASK_ANALYTIC_GLASS   = 0x10u;
+constant uint GPU_RT_MASK_ANALYTIC_EMITTER = 0x20u;
 #else
 constexpr uint32_t GPU_SHAPE_SPHERE = 0u;
 constexpr uint32_t GPU_SHAPE_PLANE  = 1u;
@@ -95,9 +98,12 @@ constexpr uint32_t GPU_GBUF_FLAG_PURE_EMISSIVE = 1u << 3;
 constexpr uint32_t GPU_GBUF_FLAG_FRONT_FACE    = 1u << 4;
 constexpr uint32_t GPU_GBUF_FLAG_CUSTOM_AMB    = 1u << 5;
 
-constexpr uint32_t GPU_RT_MASK_OPAQUE_CAUSTIC = 0x01u;
-constexpr uint32_t GPU_RT_MASK_TRANS_GLASS    = 0x02u;
-constexpr uint32_t GPU_RT_MASK_MESH_MEDIUM    = 0x04u;
+constexpr uint32_t GPU_RT_MASK_OPAQUE_CAUSTIC   = 0x01u;
+constexpr uint32_t GPU_RT_MASK_TRANS_GLASS      = 0x02u;
+constexpr uint32_t GPU_RT_MASK_MESH_MEDIUM      = 0x04u;
+constexpr uint32_t GPU_RT_MASK_ANALYTIC_OPAQUE  = 0x08u;
+constexpr uint32_t GPU_RT_MASK_ANALYTIC_GLASS   = 0x10u;
+constexpr uint32_t GPU_RT_MASK_ANALYTIC_EMITTER = 0x20u;
 #endif
 
 struct GPU_ALIGN16 GPUVertex {
@@ -233,6 +239,7 @@ struct GPU_ALIGN16 GPUUniforms {
     GPU_FLOAT4 mesh_glass_bmin;     // xyz = union world AABB min of GPU_RT_MASK_TRANS_GLASS meshes
     GPU_FLOAT4 mesh_glass_bmax;     // xyz = union world AABB max of GPU_RT_MASK_TRANS_GLASS meshes
     GPU_FLOAT4 gaze_fovea;          // xy = gaze_uv, z = perceptual_strength, w = motion_mode_flag
+    GPU_UINT4 hw_denoise_flags;     // x = use_hw_bbox_rt, y = active_neural_rr, z = num_analytic_emitters, w = apple_gpu_family
 };
 
 struct GPU_ALIGN16 GPUHudUniforms {
@@ -256,7 +263,7 @@ static_assert(sizeof(GPUPerlinTable) == 6144 && sizeof(GPUPerlinTable) % 16 == 0
 static_assert(sizeof(GPUReservoir) == 48 && sizeof(GPUReservoir) % 16 == 0, "GPUReservoir layout mismatch");
 static_assert(sizeof(GPUGBufferPixel) == 144 && sizeof(GPUGBufferPixel) % 16 == 0, "GPUGBufferPixel layout mismatch");
 static_assert(sizeof(GPUWavefrontRay) == 48 && sizeof(GPUWavefrontRay) % 16 == 0, "GPUWavefrontRay layout mismatch");
-static_assert(sizeof(GPUUniforms) == 416 && sizeof(GPUUniforms) % 16 == 0, "GPUUniforms layout mismatch");
+static_assert(sizeof(GPUUniforms) == 432 && sizeof(GPUUniforms) % 16 == 0, "GPUUniforms layout mismatch");
 static_assert(sizeof(GPUHudUniforms) == 64 && sizeof(GPUHudUniforms) % 16 == 0, "GPUHudUniforms layout mismatch");
 #endif
 

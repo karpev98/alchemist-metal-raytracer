@@ -3,6 +3,15 @@
 using namespace metal;
 using namespace metal::raytracing;
 
+#if defined(GPU_MSL_VERSION) && (GPU_MSL_VERSION >= 400) && defined(__HAVE_TENSOR__) && __has_include(<MetalPerformancePrimitives/MetalPerformancePrimitives.h>)
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#define GPU_USE_MPP_TENSOR 1
+#else
+#define GPU_USE_MPP_TENSOR 0
+#endif
+
 #include "GpuTypes.h"
 
 constant float GPU_EPSILON = 1e-4f;
@@ -854,6 +863,98 @@ inline float computeDistanceInsideIntervals(thread float* t_hits, int raw_count,
 }
 
 // ============================================================================
+// Canonical Bounding-Box BLAS Intersectors (Sphere, Box, Quad)
+// ============================================================================
+struct BBoxIsectResult {
+    bool accept [[accept_intersection]];
+    float distance [[distance]];
+};
+
+[[intersection(bounding_box, triangle_data, instancing)]]
+BBoxIsectResult unitSphereIsect(float3 origin [[origin]],
+                                float3 direction [[direction]],
+                                float min_t [[min_distance]],
+                                float max_t [[max_distance]]) {
+    BBoxIsectResult r;
+    r.accept = false;
+    r.distance = max_t;
+    float a = dot(direction, direction);
+    if (a <= 1e-12f) return r;
+    float half_b = dot(origin, direction);
+    float c = dot(origin, origin) - 1.0f;
+    float disc = half_b * half_b - a * c;
+    if (disc < 0.0f) return r;
+    float sd = sqrt(disc);
+    float inv_a = 1.0f / a;
+    float t0 = (-half_b - sd) * inv_a;
+    if (t0 >= min_t && t0 <= max_t) {
+        r.accept = true;
+        r.distance = t0;
+        return r;
+    }
+    float t1 = (-half_b + sd) * inv_a;
+    if (t1 >= min_t && t1 <= max_t) {
+        r.accept = true;
+        r.distance = t1;
+    }
+    return r;
+}
+
+[[intersection(bounding_box, triangle_data, instancing)]]
+BBoxIsectResult unitBoxIsect(float3 origin [[origin]],
+                             float3 direction [[direction]],
+                             float min_t [[min_distance]],
+                             float max_t [[max_distance]]) {
+    BBoxIsectResult r;
+    r.accept = false;
+    r.distance = max_t;
+    float t_enter = -1e30f;
+    float t_exit = 1e30f;
+    for (int axis = 0; axis < 3; ++axis) {
+        float d = direction[axis];
+        if (abs(d) < 1e-12f) {
+            if (origin[axis] < -1.0f || origin[axis] > 1.0f) return r;
+        } else {
+            float inv_d = 1.0f / d;
+            float a = (-1.0f - origin[axis]) * inv_d;
+            float b = ( 1.0f - origin[axis]) * inv_d;
+            if (a > b) { float tmp = a; a = b; b = tmp; }
+            t_enter = max(t_enter, a);
+            t_exit = min(t_exit, b);
+            if (t_enter > t_exit) return r;
+        }
+    }
+    if (t_enter >= min_t && t_enter <= max_t) {
+        r.accept = true;
+        r.distance = t_enter;
+    } else if (t_exit >= min_t && t_exit <= max_t) {
+        r.accept = true;
+        r.distance = t_exit;
+    }
+    return r;
+}
+
+[[intersection(bounding_box, triangle_data, instancing)]]
+BBoxIsectResult unitQuadIsect(float3 origin [[origin]],
+                              float3 direction [[direction]],
+                              float min_t [[min_distance]],
+                              float max_t [[max_distance]]) {
+    BBoxIsectResult r;
+    r.accept = false;
+    r.distance = max_t;
+    if (abs(direction.z) < 1e-8f) return r;
+    float t = -origin.z / direction.z;
+    if (t >= min_t && t <= max_t) {
+        float2 p = origin.xy + t * direction.xy;
+        if (p.x >= 0.0f && p.x <= 1.0f && p.y >= 0.0f && p.y <= 1.0f) {
+            r.accept = true;
+            r.distance = t;
+        }
+    }
+    return r;
+}
+
+// ============================================================================
 // Native Hardware Metal RT Scene Intersection + Volumes + Shadows
 // ============================================================================
 inline GpuHit sceneIntersect(thread const GpuRay& ray,
@@ -861,6 +962,7 @@ inline GpuHit sceneIntersect(thread const GpuRay& ray,
                              float t_max,
                              constant GPUUniforms& uniforms,
                              instance_acceleration_structure tlas,
+                             intersection_function_table<triangle_data, instancing> ift,
                              device const uint* instance_to_obj,
                              device const GPUObject* objects,
                              device const uint* analytic_object_indices,
@@ -883,71 +985,163 @@ inline GpuHit sceneIntersect(thread const GpuRay& ray,
     float3 best_B_local = float3(0.0f, 0.0f, 1.0f);
     float2 best_uv = float2(0.0f);
 
-    // 1. Analytic primitives FIRST (tightens cur_t_max before hardware TLAS traversal!)
-    uint total_analytic = uniforms.counts.x + uniforms.counts.y;
-    for (uint i = 0u; i < total_analytic; ++i) {
-        uint obj_idx = analytic_object_indices[i];
-        float t_w;
-        float3 p_l, n_l, t_l, b_l;
-        float2 uv;
-        if (intersectAnalyticRaw(objects[obj_idx], ray, t_min, cur_t_max,
-                                 t_w, p_l, n_l, t_l, b_l, uv)) {
-            if (t_w < cur_t_max) {
-                cur_t_max = t_w;
-                has_hit = true;
-                best_obj_id = obj_idx;
-                best_mat_id = objects[obj_idx].meta.z;
-                best_p_local = p_l;
-                best_geo_n_local = n_l;
-                best_N_local = n_l;
-                best_T_local = t_l;
-                best_B_local = b_l;
-                best_uv = uv;
+    if (uniforms.hw_denoise_flags.x != 0u) {
+        // 1A. Infinite planes only (bounded spheres/boxes/quads reside in unified TLAS!)
+        uint total_analytic = uniforms.counts.x + uniforms.counts.y;
+        for (uint i = uniforms.counts.x; i < total_analytic; ++i) {
+            uint obj_idx = analytic_object_indices[i];
+            float t_w;
+            float3 p_l, n_l, t_l, b_l;
+            float2 uv;
+            if (intersectAnalyticRaw(objects[obj_idx], ray, t_min, cur_t_max,
+                                     t_w, p_l, n_l, t_l, b_l, uv)) {
+                if (t_w < cur_t_max) {
+                    cur_t_max = t_w;
+                    has_hit = true;
+                    best_obj_id = obj_idx;
+                    best_mat_id = objects[obj_idx].meta.z;
+                    best_p_local = p_l;
+                    best_geo_n_local = n_l;
+                    best_N_local = n_l;
+                    best_T_local = t_l;
+                    best_B_local = b_l;
+                    best_uv = uv;
+                }
             }
         }
-    }
 
-    // 2. Hardware RT TLAS + BLAS for all Meshes using tightened cur_t_max
-    if (uniforms.misc_flags.z != 0u) {
-        intersector<triangle_data, instancing> isect;
-        isect.assume_geometry_type(geometry_type::triangle);
-        isect.force_opacity(forced_opacity::opaque);
-        metal::raytracing::ray mray(ray.origin, ray.direction, t_min, cur_t_max);
-        auto res = isect.intersect(mray, tlas, GPU_RT_MASK_OPAQUE_CAUSTIC | GPU_RT_MASK_TRANS_GLASS);
-        if (res.type == intersection_type::triangle && res.distance < cur_t_max) {
-            cur_t_max = res.distance;
-            has_hit = true;
-            uint obj_id = instance_to_obj[res.instance_id];
-            device const GPUObject& obj = objects[obj_id];
-            uint vert_off = obj.mesh_info.x;
-            uint tri_off = obj.mesh_info.y;
-            uint sub_mat_off = obj.mesh_info.z;
+        // 2A. Unified HW TLAS traversal across triangle meshes + canonical BBox primitives
+        if (uniforms.misc_flags.z != 0u) {
+            intersector<triangle_data, instancing> isect;
+            metal::raytracing::ray mray(ray.origin, ray.direction, t_min, cur_t_max);
+            uint mask = GPU_RT_MASK_OPAQUE_CAUSTIC | GPU_RT_MASK_TRANS_GLASS |
+                        GPU_RT_MASK_ANALYTIC_OPAQUE | GPU_RT_MASK_ANALYTIC_GLASS |
+                        GPU_RT_MASK_ANALYTIC_EMITTER;
+            auto res = isect.intersect(mray, tlas, mask, ift);
+            if (res.type == intersection_type::triangle && res.distance < cur_t_max) {
+                cur_t_max = res.distance;
+                has_hit = true;
+                uint obj_id = instance_to_obj[res.instance_id];
+                device const GPUObject& obj = objects[obj_id];
+                uint vert_off = obj.mesh_info.x;
+                uint tri_off = obj.mesh_info.y;
+                uint sub_mat_off = obj.mesh_info.z;
 
-            device const GPUTriShading& ts = tri_shading[tri_off + res.primitive_id];
-            device const GPUVertex& v0 = vertices[vert_off + ts.indices_mat.x];
-            device const GPUVertex& v1 = vertices[vert_off + ts.indices_mat.y];
-            device const GPUVertex& v2 = vertices[vert_off + ts.indices_mat.z];
+                device const GPUTriShading& ts = tri_shading[tri_off + res.primitive_id];
+                device const GPUVertex& v0 = vertices[vert_off + ts.indices_mat.x];
+                device const GPUVertex& v1 = vertices[vert_off + ts.indices_mat.y];
+                device const GPUVertex& v2 = vertices[vert_off + ts.indices_mat.z];
 
-            float u = res.triangle_barycentric_coord.x;
-            float v = res.triangle_barycentric_coord.y;
-            float w0 = 1.0f - u - v;
+                float u = res.triangle_barycentric_coord.x;
+                float v = res.triangle_barycentric_coord.y;
+                float w0 = 1.0f - u - v;
 
-            best_obj_id = obj_id;
-            best_mat_id = obj.meta.z;
-            if ((obj.meta.w & 1u) != 0u && ts.indices_mat.w != 0xFFFFFFFFu) {
-                best_mat_id = sub_mat_off + ts.indices_mat.w;
+                best_obj_id = obj_id;
+                best_mat_id = obj.meta.z;
+                if ((obj.meta.w & 1u) != 0u && ts.indices_mat.w != 0xFFFFFFFFu) {
+                    best_mat_id = sub_mat_off + ts.indices_mat.w;
+                }
+                best_p_local = w0 * v0.pos_u.xyz + u * v1.pos_u.xyz + v * v2.pos_u.xyz;
+                best_geo_n_local = ts.geo_normal.xyz;
+                best_N_local = safeNormalize(
+                    w0 * v0.normal_v.xyz + u * v1.normal_v.xyz + v * v2.normal_v.xyz,
+                    ts.geo_normal.xyz
+                );
+                best_uv = w0 * float2(v0.pos_u.w, v0.normal_v.w)
+                        + u * float2(v1.pos_u.w, v1.normal_v.w)
+                        + v * float2(v2.pos_u.w, v2.normal_v.w);
+                best_T_local = w0 * v0.tangent_h.xyz + u * v1.tangent_h.xyz + v * v2.tangent_h.xyz;
+                best_B_local = w0 * v0.bitangent.xyz + u * v1.bitangent.xyz + v * v2.bitangent.xyz;
+            } else if (res.type == intersection_type::bounding_box && res.distance < cur_t_max) {
+                uint obj_id = instance_to_obj[res.instance_id];
+                float t_w;
+                float3 p_l, n_l, t_l, b_l;
+                float2 uv;
+                float t_upper = min(cur_t_max * 1.0005f + 1e-4f, res.distance * 1.001f + 1e-3f);
+                if (intersectAnalyticRaw(objects[obj_id], ray, t_min, t_upper,
+                                         t_w, p_l, n_l, t_l, b_l, uv)) {
+                    if (!has_hit || t_w <= cur_t_max) {
+                        cur_t_max = t_w;
+                        has_hit = true;
+                        best_obj_id = obj_id;
+                        best_mat_id = objects[obj_id].meta.z;
+                        best_p_local = p_l;
+                        best_geo_n_local = n_l;
+                        best_N_local = n_l;
+                        best_T_local = t_l;
+                        best_B_local = b_l;
+                        best_uv = uv;
+                    }
+                }
             }
-            best_p_local = w0 * v0.pos_u.xyz + u * v1.pos_u.xyz + v * v2.pos_u.xyz;
-            best_geo_n_local = ts.geo_normal.xyz;
-            best_N_local = safeNormalize(
-                w0 * v0.normal_v.xyz + u * v1.normal_v.xyz + v * v2.normal_v.xyz,
-                ts.geo_normal.xyz
-            );
-            best_uv = w0 * float2(v0.pos_u.w, v0.normal_v.w)
-                    + u * float2(v1.pos_u.w, v1.normal_v.w)
-                    + v * float2(v2.pos_u.w, v2.normal_v.w);
-            best_T_local = w0 * v0.tangent_h.xyz + u * v1.tangent_h.xyz + v * v2.tangent_h.xyz;
-            best_B_local = w0 * v0.bitangent.xyz + u * v1.bitangent.xyz + v * v2.bitangent.xyz;
+        }
+    } else {
+        // 1B. Analytic primitives FIRST (tightens cur_t_max before hardware TLAS traversal!)
+        uint total_analytic = uniforms.counts.x + uniforms.counts.y;
+        for (uint i = 0u; i < total_analytic; ++i) {
+            uint obj_idx = analytic_object_indices[i];
+            float t_w;
+            float3 p_l, n_l, t_l, b_l;
+            float2 uv;
+            if (intersectAnalyticRaw(objects[obj_idx], ray, t_min, cur_t_max,
+                                     t_w, p_l, n_l, t_l, b_l, uv)) {
+                if (t_w < cur_t_max) {
+                    cur_t_max = t_w;
+                    has_hit = true;
+                    best_obj_id = obj_idx;
+                    best_mat_id = objects[obj_idx].meta.z;
+                    best_p_local = p_l;
+                    best_geo_n_local = n_l;
+                    best_N_local = n_l;
+                    best_T_local = t_l;
+                    best_B_local = b_l;
+                    best_uv = uv;
+                }
+            }
+        }
+
+        // 2B. Hardware RT TLAS + BLAS for all triangle Meshes using tightened cur_t_max
+        if (uniforms.misc_flags.z != 0u) {
+            intersector<triangle_data, instancing> isect;
+            isect.assume_geometry_type(geometry_type::triangle);
+            isect.force_opacity(forced_opacity::opaque);
+            metal::raytracing::ray mray(ray.origin, ray.direction, t_min, cur_t_max);
+            auto res = isect.intersect(mray, tlas, GPU_RT_MASK_OPAQUE_CAUSTIC | GPU_RT_MASK_TRANS_GLASS);
+            if (res.type == intersection_type::triangle && res.distance < cur_t_max) {
+                cur_t_max = res.distance;
+                has_hit = true;
+                uint obj_id = instance_to_obj[res.instance_id];
+                device const GPUObject& obj = objects[obj_id];
+                uint vert_off = obj.mesh_info.x;
+                uint tri_off = obj.mesh_info.y;
+                uint sub_mat_off = obj.mesh_info.z;
+
+                device const GPUTriShading& ts = tri_shading[tri_off + res.primitive_id];
+                device const GPUVertex& v0 = vertices[vert_off + ts.indices_mat.x];
+                device const GPUVertex& v1 = vertices[vert_off + ts.indices_mat.y];
+                device const GPUVertex& v2 = vertices[vert_off + ts.indices_mat.z];
+
+                float u = res.triangle_barycentric_coord.x;
+                float v = res.triangle_barycentric_coord.y;
+                float w0 = 1.0f - u - v;
+
+                best_obj_id = obj_id;
+                best_mat_id = obj.meta.z;
+                if ((obj.meta.w & 1u) != 0u && ts.indices_mat.w != 0xFFFFFFFFu) {
+                    best_mat_id = sub_mat_off + ts.indices_mat.w;
+                }
+                best_p_local = w0 * v0.pos_u.xyz + u * v1.pos_u.xyz + v * v2.pos_u.xyz;
+                best_geo_n_local = ts.geo_normal.xyz;
+                best_N_local = safeNormalize(
+                    w0 * v0.normal_v.xyz + u * v1.normal_v.xyz + v * v2.normal_v.xyz,
+                    ts.geo_normal.xyz
+                );
+                best_uv = w0 * float2(v0.pos_u.w, v0.normal_v.w)
+                        + u * float2(v1.pos_u.w, v1.normal_v.w)
+                        + v * float2(v2.pos_u.w, v2.normal_v.w);
+                best_T_local = w0 * v0.tangent_h.xyz + u * v1.tangent_h.xyz + v * v2.tangent_h.xyz;
+                best_B_local = w0 * v0.bitangent.xyz + u * v1.bitangent.xyz + v * v2.bitangent.xyz;
+            }
         }
     }
 
@@ -1080,10 +1274,46 @@ inline bool isShadowHardBlocked(thread const GpuRay& shadow_ray,
                                 uint ignore_emitter_idx,
                                 constant GPUUniforms& uniforms,
                                 instance_acceleration_structure tlas,
+                                intersection_function_table<triangle_data, instancing> ift,
                                 device const GPUObject* objects,
                                 device const uint* analytic_object_indices,
+                                device const uint* analytic_emitter_indices,
                                 device const GPUMaterial* materials) {
     if (limit <= GPU_EPSILON) return false;
+
+    if (uniforms.hw_denoise_flags.x != 0u) {
+        if (uniforms.misc_flags.z != 0u) {
+            intersector<triangle_data, instancing> shadow_isect;
+            shadow_isect.accept_any_intersection(true);
+            metal::raytracing::ray sray(shadow_ray.origin, shadow_ray.direction, GPU_EPSILON, limit);
+            auto res = shadow_isect.intersect(
+                sray, tlas, GPU_RT_MASK_OPAQUE_CAUSTIC | GPU_RT_MASK_ANALYTIC_OPAQUE, ift
+            );
+            if (res.type != intersection_type::none) {
+                return true;
+            }
+        }
+        uint inf_end = uniforms.counts.x + uniforms.counts.y;
+        for (uint i = uniforms.counts.x; i < inf_end; ++i) {
+            uint obj_idx = analytic_object_indices[i];
+            if (obj_idx == ignore_emitter_idx) continue;
+            device const GPUMaterial& m = materials[objects[obj_idx].meta.z];
+            if (m.tex_ids.z == 0 || m.tex_ids.w != 0) {
+                if (intersectAnalyticAny(objects[obj_idx], shadow_ray, GPU_EPSILON, limit)) {
+                    return true;
+                }
+            }
+        }
+        uint n_em = uniforms.hw_denoise_flags.z;
+        for (uint i = 0u; i < n_em; ++i) {
+            uint obj_idx = analytic_emitter_indices[i];
+            if (obj_idx == ignore_emitter_idx) continue;
+            if (intersectAnalyticAny(objects[obj_idx], shadow_ray, GPU_EPSILON, limit)) {
+                return true;
+            }
+        }
+        return false;
+    }
 
     // 1. Hardware RT accept_any_intersection for opaque & caustic-casting meshes
     if (uniforms.misc_flags.z != 0u) {
@@ -1119,9 +1349,11 @@ inline float3 shadowTransmittance(thread const GpuRay& shadow_ray,
                                   uint ignore_emitter_idx,
                                   constant GPUUniforms& uniforms,
                                   instance_acceleration_structure tlas,
+                                  intersection_function_table<triangle_data, instancing> ift,
                                   device const uint* instance_to_obj,
                                   device const GPUObject* objects,
                                   device const uint* analytic_object_indices,
+                                  device const uint* analytic_emitter_indices,
                                   device const GPUMaterial* materials,
                                   device const uint* analytic_glass_indices,
                                   device const GPUMeshMedium* mesh_media,
@@ -1134,7 +1366,7 @@ inline float3 shadowTransmittance(thread const GpuRay& shadow_ray,
     }
 
     if (isShadowHardBlocked(shadow_ray, limit, ignore_emitter_idx, uniforms,
-                            tlas, objects, analytic_object_indices, materials)) {
+                            tlas, ift, objects, analytic_object_indices, analytic_emitter_indices, materials)) {
         return float3(0.0f);
     }
 
@@ -1579,9 +1811,11 @@ inline float3 evalDirectForHit(float3 hit_pos,
                                thread GpuRNG& rng,
                                constant GPUUniforms& uniforms,
                                instance_acceleration_structure tlas,
+                               intersection_function_table<triangle_data, instancing> ift,
                                device const uint* instance_to_obj,
                                device const GPUObject* objects,
                                device const uint* analytic_object_indices,
+                               device const uint* analytic_emitter_indices,
                                device const GPUMaterial* materials,
                                texture2d<float, access::sample> caustic_tex,
                                device const GPULight* lights,
@@ -1646,8 +1880,9 @@ inline float3 evalDirectForHit(float3 hit_pos,
 
                 GpuRay sray = makeRay(hit_pos + GPU_EPSILON * geo_normal, l_dir);
                 float3 vis = shadowTransmittance(sray, l_dist, emitter_idx, uniforms,
-                                                 tlas, instance_to_obj, objects, analytic_object_indices,
-                                                 materials, analytic_glass_indices, mesh_media, blob_media, blobs);
+                                                 tlas, ift, instance_to_obj, objects, analytic_object_indices,
+                                                 analytic_emitter_indices, materials, analytic_glass_indices,
+                                                 mesh_media, blob_media, blobs);
                 if (vis.x <= 0.0f && vis.y <= 0.0f && vis.z <= 0.0f) continue;
 
                 float3 contrib = kd * NdotL;
@@ -1699,8 +1934,9 @@ inline float3 evalDirectForHit(float3 hit_pos,
                 float3 l_dir = to_l / l_dist;
                 GpuRay sray = makeRay(hit_pos + GPU_EPSILON * geo_normal, l_dir);
                 float3 vis = shadowTransmittance(sray, l_dist, lights[ris.meta.x].meta.y, uniforms,
-                                                 tlas, instance_to_obj, objects, analytic_object_indices,
-                                                 materials, analytic_glass_indices, mesh_media, blob_media, blobs);
+                                                 tlas, ift, instance_to_obj, objects, analytic_object_indices,
+                                                 analytic_emitter_indices, materials, analytic_glass_indices,
+                                                 mesh_media, blob_media, blobs);
                 direct += vis * best_F * W;
             }
         }
@@ -1728,9 +1964,11 @@ inline float3 traceRayIterative(GpuRay primary_ray,
                                 thread GpuRNG& rng,
                                 constant GPUUniforms& uniforms,
                                 instance_acceleration_structure tlas,
+                                intersection_function_table<triangle_data, instancing> ift,
                                 device const uint* instance_to_obj,
                                 device const GPUObject* objects,
                                 device const uint* analytic_object_indices,
+                                device const uint* analytic_emitter_indices,
                                 device const GPUTriShading* tri_shading,
                                 device const GPUVertex* vertices,
                                 device const GPUMaterial* materials,
@@ -1761,7 +1999,7 @@ inline float3 traceRayIterative(GpuRay primary_ray,
             }
 
             GpuHit hit = sceneIntersect(cur_ray, GPU_EPSILON, GPU_INF, uniforms,
-                                        tlas, instance_to_obj, objects, analytic_object_indices,
+                                        tlas, ift, instance_to_obj, objects, analytic_object_indices,
                                         tri_shading, vertices, materials, scene_tex_array);
 
             float vol_dist = hit.hit ? hit.distance : GPU_INF;
@@ -1870,8 +2108,8 @@ inline float3 traceRayIterative(GpuRay primary_ray,
 
             float3 direct = evalDirectForHit(hit.intersection, N, hit.geo_normal, V, kd, ks, shininess, amb_base,
                                              light_sample_mode, rng, uniforms,
-                                             tlas, instance_to_obj, objects, analytic_object_indices,
-                                             materials, caustic_tex, lights, alias_table,
+                                             tlas, ift, instance_to_obj, objects, analytic_object_indices,
+                                             analytic_emitter_indices, materials, caustic_tex, lights, alias_table,
                                              analytic_glass_indices, mesh_media, blob_media, blobs);
 
             if (reflectivity > 0.0f && bounce < max_depth) {
@@ -1929,6 +2167,8 @@ kernel void raytraceKernel(
     device const GPUBlobMedium*            blob_media              [[buffer(12)]],
     device const GPUBlob*                  blobs                   [[buffer(13)]],
     device const GPUPerlinTable*           perlin_tables           [[buffer(14)]],
+    intersection_function_table<triangle_data, instancing> ift          [[buffer(27)]],
+    device const uint*                     analytic_emitter_indices [[buffer(28)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     uint width = uniforms.dims.x;
@@ -1944,8 +2184,8 @@ kernel void raytraceKernel(
         GpuRNG rng = makeRNG(pixel_idx, s, rng_frame);
         GpuRay ray = generateCameraRay(gid.x, gid.y, s, spp, uniforms, rng);
         float3 c = traceRayIterative(ray, 0, float3(1.0f), 0, rng, uniforms,
-                                     tlas, instance_to_obj, objects, analytic_object_indices,
-                                     tri_shading, vertices, materials,
+                                     tlas, ift, instance_to_obj, objects, analytic_object_indices,
+                                     analytic_emitter_indices, tri_shading, vertices, materials,
                                      scene_tex_array, env_tex, caustic_tex,
                                      lights, alias_table, analytic_glass_indices,
                                      mesh_media, blob_media, blobs, perlin_tables);
@@ -1985,6 +2225,8 @@ kernel void restirInitKernel(
     device const GPUGBufferPixel*          gbuffer_prev            [[buffer(16)]],
     device GPUReservoir*                   init_reservoirs         [[buffer(17)]],
     device atomic_uint*                    wf_counters             [[buffer(21)]],
+    intersection_function_table<triangle_data, instancing> ift          [[buffer(27)]],
+    device const uint*                     analytic_emitter_indices [[buffer(28)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     if (gid.x == 0u && gid.y == 0u) {
@@ -2003,7 +2245,7 @@ kernel void restirInitKernel(
 
     GpuRay ray = generateCameraRay(gid.x, gid.y, 0u, 1u, uniforms, rng);
     GpuHit hit = sceneIntersect(ray, GPU_EPSILON, GPU_INF, uniforms,
-                                tlas, instance_to_obj, objects, analytic_object_indices,
+                                tlas, ift, instance_to_obj, objects, analytic_object_indices,
                                 tri_shading, vertices, materials, scene_tex_array);
 
     float vol_dist = hit.hit ? hit.distance : GPU_INF;
@@ -2167,7 +2409,8 @@ kernel void restirInitKernel(
                 float3 l_dir = to_l / l_dist;
                 GpuRay sray = makeRay(hit.intersection + GPU_EPSILON * hit.geo_normal, l_dir);
                 if (isShadowHardBlocked(sray, l_dist - GPU_EPSILON, lights[R.meta.x].meta.y, uniforms,
-                                        tlas, objects, analytic_object_indices, materials)) {
+                                        tlas, ift, objects, analytic_object_indices,
+                                        analytic_emitter_indices, materials)) {
                     R.sample_pos_wsum.w = 0.0f;
                     R.sample_norm_W.w = 0.0f;
                 }
@@ -2472,6 +2715,8 @@ kernel void restirDirectShadeKernel(
     device uint*                           glass_pixel_list        [[buffer(23)]],
     device uint*                           wf_pixel_rgb            [[buffer(24)]],
     device GPUWavefrontRay*                glass_ray_queue         [[buffer(25)]],
+    intersection_function_table<triangle_data, instancing> ift          [[buffer(27)]],
+    device const uint*                     analytic_emitter_indices [[buffer(28)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
     uint width = uniforms.dims.x;
@@ -2583,8 +2828,9 @@ kernel void restirDirectShadeKernel(
         if (max(F.x, max(F.y, F.z)) > 0.0f) {
             GpuRay sray = makeRay(hit_pos + GPU_EPSILON * geo_n, l_dir);
             float3 vis = shadowTransmittance(sray, l_dist, lights[R.meta.x].meta.y, uniforms,
-                                             tlas, instance_to_obj, objects, analytic_object_indices,
-                                             materials, analytic_glass_indices, mesh_media, blob_media, blobs);
+                                             tlas, ift, instance_to_obj, objects, analytic_object_indices,
+                                             analytic_emitter_indices, materials, analytic_glass_indices,
+                                             mesh_media, blob_media, blobs);
             direct += vis * F * R.sample_norm_W.w;
         }
     }
@@ -2670,9 +2916,11 @@ inline float3 traceGlossyBounceLoop(GpuRay cur_ray,
                                    thread GpuRNG& rng,
                                    constant GPUUniforms& uniforms,
                                    instance_acceleration_structure tlas,
+                                   intersection_function_table<triangle_data, instancing> ift,
                                    device const uint* instance_to_obj,
                                    device const GPUObject* objects,
                                    device const uint* analytic_object_indices,
+                                   device const uint* analytic_emitter_indices,
                                    device const GPUTriShading* tri_shading,
                                    device const GPUVertex* vertices,
                                    device const GPUMaterial* materials,
@@ -2694,7 +2942,7 @@ inline float3 traceGlossyBounceLoop(GpuRay cur_ray,
         }
 
         GpuHit hit = sceneIntersect(cur_ray, GPU_EPSILON, GPU_INF, uniforms,
-                                    tlas, instance_to_obj, objects, analytic_object_indices,
+                                    tlas, ift, instance_to_obj, objects, analytic_object_indices,
                                     tri_shading, vertices, materials, scene_tex_array);
 
         float vol_dist = hit.hit ? hit.distance : GPU_INF;
@@ -2788,8 +3036,8 @@ inline float3 traceGlossyBounceLoop(GpuRay cur_ray,
 
         float3 direct = evalDirectForHit(hit.intersection, N, hit.geo_normal, V, kd, ks, shininess, amb_base,
                                          light_sample_mode, rng, uniforms,
-                                         tlas, instance_to_obj, objects, analytic_object_indices,
-                                         materials, caustic_tex, lights, alias_table,
+                                         tlas, ift, instance_to_obj, objects, analytic_object_indices,
+                                         analytic_emitter_indices, materials, caustic_tex, lights, alias_table,
                                          analytic_glass_indices, mesh_media, blob_media, blobs);
 
         if (reflectivity > 0.0f && bounce < max_depth) {
@@ -2827,9 +3075,11 @@ inline float3 traceGlassRayLoop(GpuRay primary_ray,
                                 thread GpuRNG& rng,
                                 constant GPUUniforms& uniforms,
                                 instance_acceleration_structure tlas,
+                                intersection_function_table<triangle_data, instancing> ift,
                                 device const uint* instance_to_obj,
                                 device const GPUObject* objects,
                                 device const uint* analytic_object_indices,
+                                device const uint* analytic_emitter_indices,
                                 device const GPUTriShading* tri_shading,
                                 device const GPUVertex* vertices,
                                 device const GPUMaterial* materials,
@@ -2863,7 +3113,7 @@ inline float3 traceGlassRayLoop(GpuRay primary_ray,
             }
 
             GpuHit hit = sceneIntersect(cur_ray, GPU_EPSILON, GPU_INF, uniforms,
-                                        tlas, instance_to_obj, objects, analytic_object_indices,
+                                        tlas, ift, instance_to_obj, objects, analytic_object_indices,
                                         tri_shading, vertices, materials, scene_tex_array);
 
             float vol_dist = hit.hit ? hit.distance : GPU_INF;
@@ -2974,8 +3224,8 @@ inline float3 traceGlassRayLoop(GpuRay primary_ray,
 
             float3 direct = evalDirectForHit(hit.intersection, N, hit.geo_normal, V, kd, ks, shininess, amb_base,
                                              light_sample_mode, rng, uniforms,
-                                             tlas, instance_to_obj, objects, analytic_object_indices,
-                                             materials, caustic_tex, lights, alias_table,
+                                             tlas, ift, instance_to_obj, objects, analytic_object_indices,
+                                             analytic_emitter_indices, materials, caustic_tex, lights, alias_table,
                                              analytic_glass_indices, mesh_media, blob_media, blobs);
 
             if (reflectivity > 0.0f && bounce < max_depth) {
@@ -3036,6 +3286,8 @@ kernel void wavefrontGlossyKernel(
     device const GPUGBufferPixel*          gbuffer_curr            [[buffer(15)]],
     device const uint*                     wf_counters             [[buffer(21)]],
     device const uint*                     glossy_queue            [[buffer(22)]],
+    intersection_function_table<triangle_data, instancing> ift          [[buffer(27)]],
+    device const uint*                     analytic_emitter_indices [[buffer(28)]],
     uint tid [[thread_position_in_grid]]
 ) {
     uint count = wf_counters[0];
@@ -3072,8 +3324,8 @@ kernel void wavefrontGlossyKernel(
     GpuRay refl_ray = makeRay(gbuf.pos_dist.xyz + GPU_EPSILON * geo_n, R_dir);
     float3 sec_radiance = traceGlossyBounceLoop(
         refl_ray, vol_trans * reflectivity, ray_max_depth, sec_light_mode, rng, uniforms,
-        tlas, instance_to_obj, objects, analytic_object_indices,
-        tri_shading, vertices, materials, scene_tex_array, env_tex, caustic_tex,
+        tlas, ift, instance_to_obj, objects, analytic_object_indices,
+        analytic_emitter_indices, tri_shading, vertices, materials, scene_tex_array, env_tex, caustic_tex,
         lights, alias_table, analytic_glass_indices, mesh_media, blob_media, blobs, perlin_tables
     );
 
@@ -3108,6 +3360,8 @@ kernel void wavefrontGlassKernel(
     device const uint*                     wf_counters             [[buffer(21)]],
     device atomic_uint*                    wf_pixel_rgb            [[buffer(24)]],
     device const GPUWavefrontRay*          glass_ray_queue         [[buffer(25)]],
+    intersection_function_table<triangle_data, instancing> ift          [[buffer(27)]],
+    device const uint*                     analytic_emitter_indices [[buffer(28)]],
     uint tid [[thread_position_in_grid]]
 ) {
     uint count = wf_counters[1];
@@ -3128,8 +3382,8 @@ kernel void wavefrontGlassKernel(
     GpuRNG rng = makeRNG(pixel_idx, branch_tag, uniforms.misc_flags.w * 53u + 41u);
     float3 sec_radiance = traceGlassRayLoop(
         cur_ray, init_tp, ray_max_bounces, sec_light_mode, rng, uniforms,
-        tlas, instance_to_obj, objects, analytic_object_indices,
-        tri_shading, vertices, materials, scene_tex_array, env_tex, caustic_tex,
+        tlas, ift, instance_to_obj, objects, analytic_object_indices,
+        analytic_emitter_indices, tri_shading, vertices, materials, scene_tex_array, env_tex, caustic_tex,
         lights, alias_table, analytic_glass_indices, mesh_media, blob_media, blobs, perlin_tables
     );
 
@@ -3193,12 +3447,316 @@ fragment DepthFragOut depthFrag(DepthVertexOut in [[stage_in]],
     uint h = uniforms.dims.y;
     float d = 1.0f;
     if (gid.x < w && gid.y < h) {
-        float dist = gbuffer_curr[gid.y * w + gid.x].pos_dist.w;
-        d = (dist < 0.0f) ? 1.0f : clamp(dist / (dist + 1.0f), 0.0f, 0.9999f);
+        GPUGBufferPixel g = gbuffer_curr[gid.y * w + gid.x];
+        float dist = g.pos_dist.w;
+        if (dist >= 0.0f) {
+            constexpr float z_near = 0.05f;
+            constexpr float z_far = 500.0f;
+            float z_e = dot(g.pos_dist.xyz - uniforms.camera_eye.xyz, uniforms.camera_forward.xyz);
+            if (z_e > 1e-4f) {
+                d = clamp((z_far * (z_e - z_near)) / (max(z_e, z_near) * (z_far - z_near)), 0.0f, 0.99999f);
+            }
+        }
     }
     DepthFragOut out;
     out.depth = d;
     return out;
+}
+
+// ============================================================================
+// G-Buffer Guide Extraction for Metal 4 MTLFXTemporalDenoisedScaler
+// ============================================================================
+kernel void extractDenoiseGuidesKernel(
+    texture2d<float, access::write> diff_alb_tex [[texture(0)]],
+    texture2d<float, access::write> spec_alb_tex [[texture(1)]],
+    texture2d<float, access::write> normal_tex   [[texture(2)]],
+    texture2d<float, access::write> rough_tex    [[texture(3)]],
+    constant GPUUniforms&           uniforms     [[buffer(0)]],
+    device const GPUGBufferPixel*   gbuffer_curr [[buffer(15)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint w = uniforms.dims.x;
+    uint h = uniforms.dims.y;
+    if (gid.x >= w || gid.y >= h) return;
+
+    GPUGBufferPixel g = gbuffer_curr[gid.y * w + gid.x];
+    uint flags = g.meta.x;
+
+    float4 diff_alb = float4(1.0f, 1.0f, 1.0f, 1.0f);
+    float4 spec_alb = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    float4 norm_out = float4(0.0f, 1.0f, 0.0f, 1.0f);
+    float rough_out = 1.0f;
+
+    if ((flags & GPU_GBUF_FLAG_HIT) == 0u || (flags & GPU_GBUF_FLAG_PURE_EMISSIVE) != 0u) {
+        diff_alb = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        spec_alb = float4(0.0f, 0.0f, 0.0f, 1.0f);
+        norm_out = float4(safeNormalize(-g.ray_dir_vol.xyz, float3(0.0f, 1.0f, 0.0f)), 1.0f);
+        rough_out = 1.0f;
+    } else if ((flags & GPU_GBUF_FLAG_DIELECTRIC) != 0u) {
+        diff_alb = float4(0.04f, 0.04f, 0.04f, 1.0f);
+        spec_alb = float4(1.0f, 1.0f, 1.0f, 1.0f);
+        norm_out = float4(safeNormalize(g.normal_shininess.xyz, float3(0.0f, 1.0f, 0.0f)), 1.0f);
+        rough_out = 0.02f;
+    } else {
+        float refl = clamp(g.geo_norm_refl.w, 0.0f, 1.0f);
+        float3 kd = clamp(g.kd_rough.xyz, float3(0.0f), float3(1.0f));
+        float3 ks = clamp(g.ks_ior.xyz, float3(0.0f), float3(1.0f));
+        diff_alb = float4(max(kd * (1.0f - refl), float3(0.03f)), 1.0f);
+        spec_alb = float4(max(ks * refl, float3(refl * 0.85f)), 1.0f);
+        norm_out = float4(safeNormalize(g.normal_shininess.xyz, float3(0.0f, 1.0f, 0.0f)), 1.0f);
+        float r_raw = g.kd_rough.w;
+        rough_out = (refl > 0.01f)
+            ? clamp(r_raw, 0.02f, 1.0f)
+            : clamp(1.0f - 0.5f * clamp(g.normal_shininess.w / 128.0f, 0.0f, 1.0f), 0.35f, 1.0f);
+    }
+
+    diff_alb_tex.write(diff_alb, gid);
+    spec_alb_tex.write(spec_alb, gid);
+    normal_tex.write(norm_out, gid);
+    rough_tex.write(float4(rough_out, 0.0f, 0.0f, 1.0f), gid);
+}
+
+// ============================================================================
+// Metal 4 Shader Tensor (MPP matmul2d) Neural Ray-Reconstruction Kernel
+// ============================================================================
+inline float nrrSigmoid(float x) {
+    return 1.0f / (1.0f + exp(-clamp(x, -12.0f, 12.0f)));
+}
+
+kernel void neuralRayReconstructKernel(
+    texture2d<float, access::read>  src_tex      [[texture(0)]],
+    texture2d<float, access::write> dst_tex      [[texture(1)]],
+    constant GPUUniforms&           uniforms     [[buffer(0)]],
+    device const GPUGBufferPixel*   gbuffer_curr [[buffer(15)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint  lane [[thread_index_in_threadgroup]]
+) {
+    uint w = uniforms.dims.x;
+    uint h = uniforms.dims.y;
+    uint px = tgid.x * 8u + (lane & 7u);
+    uint py = tgid.y * 4u + (lane >> 3u);
+    uint sx = min(px, w - 1u);
+    uint sy = min(py, h - 1u);
+    uint2 sc = uint2(sx, sy);
+
+    GPUGBufferPixel g_c = gbuffer_curr[sy * w + sx];
+    uint flags_c = g_c.meta.x;
+    bool hit_c = (flags_c & GPU_GBUF_FLAG_HIT) != 0u;
+    bool pure_em_c = (flags_c & GPU_GBUF_FLAG_PURE_EMISSIVE) != 0u;
+    bool diel_c = (flags_c & GPU_GBUF_FLAG_DIELECTRIC) != 0u;
+    float refl_c = clamp(g_c.geo_norm_refl.w, 0.0f, 1.0f);
+    float rough_c = clamp(g_c.kd_rough.w, 0.0f, 1.0f);
+    bool is_spec_or_sky = !hit_c || pure_em_c || diel_c || (refl_c > 0.45f && rough_c < 0.08f);
+
+    float3 c_center = src_tex.read(sc).xyz;
+    if (!all(isfinite(c_center))) c_center = float3(0.0f);
+    float3 alb_c = is_spec_or_sky
+        ? float3(1.0f)
+        : max(g_c.kd_rough.xyz * (1.0f - refl_c) + g_c.ks_ior.xyz * refl_c, float3(0.04f));
+    float3 irr_c = is_spec_or_sky ? c_center : (c_center / alb_c);
+    float3 N_c = safeNormalize(g_c.normal_shininess.xyz, float3(0.0f, 1.0f, 0.0f));
+    float dist_c = max(0.0f, g_c.pos_dist.w);
+
+    // Compute 3x3 irradiance moments & edge discontinuities
+    float3 sum_3x3 = float3(0.0f);
+    float3 sum2_3x3 = float3(0.0f);
+    float max_dn = 0.0f;
+    float max_dd = 0.0f;
+    float w3_sum = 0.0f;
+    for (int dy = -1; dy <= 1; ++dy) {
+        for (int dx = -1; dx <= 1; ++dx) {
+            uint2 nc = uint2(uint(clamp(int(sx) + dx, 0, int(w) - 1)),
+                             uint(clamp(int(sy) + dy, 0, int(h) - 1)));
+            GPUGBufferPixel g_q = gbuffer_curr[nc.y * w + nc.x];
+            uint fq = g_q.meta.x;
+            bool spec_q = ((fq & GPU_GBUF_FLAG_HIT) == 0u) ||
+                          ((fq & GPU_GBUF_FLAG_PURE_EMISSIVE) != 0u) ||
+                          ((fq & GPU_GBUF_FLAG_DIELECTRIC) != 0u);
+            float3 c_q = src_tex.read(nc).xyz;
+            if (!all(isfinite(c_q))) c_q = c_center;
+            float rq = clamp(g_q.geo_norm_refl.w, 0.0f, 1.0f);
+            float3 alb_q = spec_q ? float3(1.0f) : max(g_q.kd_rough.xyz * (1.0f - rq) + g_q.ks_ior.xyz * rq, float3(0.04f));
+            float3 irr_q = spec_q ? c_q : (c_q / alb_q);
+            float3 log_q = log(1.0f + clamp(irr_q, float3(0.0f), float3(64.0f)));
+            sum_3x3 += log_q;
+            sum2_3x3 += log_q * log_q;
+            w3_sum += 1.0f;
+
+            float3 N_q = safeNormalize(g_q.normal_shininess.xyz, N_c);
+            max_dn = max(max_dn, 1.0f - max(0.0f, dot(N_c, N_q)));
+            float dist_q = max(0.0f, g_q.pos_dist.w);
+            max_dd = max(max_dd, abs(dist_c - dist_q) / max(0.15f, dist_c));
+        }
+    }
+    float3 mean_log = sum_3x3 / max(w3_sum, 1.0f);
+    float3 var_log = max(sum2_3x3 / max(w3_sum, 1.0f) - mean_log * mean_log, float3(0.0f));
+    float std_luma = sqrt(clamp(luminance3(var_log), 0.0f, 4.0f));
+    float3 log_irr_c = log(1.0f + clamp(irr_c, float3(0.0f), float3(64.0f)));
+    float delta_c = length(log_irr_c - mean_log);
+
+    float w_narrow = 0.0f;
+    float w_wide = 0.0f;
+    float detail_sharp = 0.0f;
+    float clamp_k = 2.0f;
+
+#if GPU_USE_MPP_TENSOR
+    // Inline Metal 4 Shader Tensor 2-layer half MLP (32x16 * 16x16 -> ReLU -> 32x16 * 16x16)
+    threadgroup half A_mem[32 * 16];
+    threadgroup half W_mem[16 * 16];
+    threadgroup half C_mem[32 * 16];
+
+    uint row_off = lane * 16u;
+    A_mem[row_off + 0u]  = half(log_irr_c.x * 0.25f);
+    A_mem[row_off + 1u]  = half(log_irr_c.y * 0.25f);
+    A_mem[row_off + 2u]  = half(log_irr_c.z * 0.25f);
+    A_mem[row_off + 3u]  = half(std_luma);
+    A_mem[row_off + 4u]  = half(N_c.x);
+    A_mem[row_off + 5u]  = half(N_c.y);
+    A_mem[row_off + 6u]  = half(N_c.z);
+    A_mem[row_off + 7u]  = half(log(1.0f + dist_c) * 0.25f);
+    A_mem[row_off + 8u]  = half(rough_c);
+    A_mem[row_off + 9u]  = half(is_spec_or_sky ? 1.0f : 0.0f);
+    A_mem[row_off + 10u] = half(clamp(max_dn, 0.0f, 1.0f));
+    A_mem[row_off + 11u] = half(clamp(max_dd, 0.0f, 1.0f));
+    A_mem[row_off + 12u] = half(clamp(float(uniforms.dims.w) * 0.125f, 0.0f, 1.0f));
+    A_mem[row_off + 13u] = half(uniforms.gaze_fovea.w);
+    A_mem[row_off + 14u] = half(clamp(delta_c, 0.0f, 2.0f));
+    A_mem[row_off + 15u] = half(1.0h);
+
+    // Layer 1 weights (16x16): rows = input feature k, cols = hidden neuron n
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane * 8u + e;
+        uint k = idx / 16u;
+        uint n = idx & 15u;
+        half w1 = 0.0h;
+        if (n == 0u) { // High variance detector
+            w1 = (k == 3u) ? 2.4h : ((k == 14u) ? 1.3h : ((k == 10u) ? -1.4h : ((k == 11u) ? -1.2h : ((k == 15u) ? -0.15h : 0.0h))));
+        } else if (n == 1u) { // Wide flat-diffuse detector
+            w1 = (k == 3u) ? 1.8h : ((k == 8u) ? 0.6h : ((k == 10u) ? -2.2h : ((k == 11u) ? -2.0h : ((k == 9u) ? -3.0h : 0.0h))));
+        } else if (n == 2u) { // Edge/detail protector
+            w1 = (k == 10u) ? 2.5h : ((k == 11u) ? 2.2h : ((k == 9u) ? 2.0h : ((k == 12u) ? 0.8h : 0.0h)));
+        } else if (n == 3u) { // Firefly / variance outlier detector
+            w1 = (k == 14u) ? 2.1h : ((k == 3u) ? -0.8h : ((k == 13u) ? 0.4h : 0.0h));
+        } else if (n < 8u) {
+            w1 = (k == (n + 6u)) ? 0.65h : ((k == 3u) ? 0.45h : 0.0h);
+        }
+        W_mem[idx] = w1;
+    }
+    for (uint j = 0u; j < 16u; ++j) C_mem[row_off + j] = 0.0h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    constexpr auto mm_desc = matmul2d_descriptor(32, 16, 16, false, false, true);
+    matmul2d<mm_desc, execution_simdgroups<1>> mm_op;
+
+    auto tA = tensor<threadgroup half, extents<int32_t, 16, 32>, tensor_inline>(A_mem, extents<int32_t, 16, 32>());
+    auto tW = tensor<threadgroup half, extents<int32_t, 16, 16>, tensor_inline>(W_mem, extents<int32_t, 16, 16>());
+    auto tC = tensor<threadgroup half, extents<int32_t, 16, 32>, tensor_inline>(C_mem, extents<int32_t, 16, 32>());
+    mm_op.run(tA, tW, tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint j = 0u; j < 16u; ++j) {
+        A_mem[row_off + j] = max(half(0.0h), C_mem[row_off + j]);
+        C_mem[row_off + j] = 0.0h;
+    }
+
+    // Layer 2 weights (16x16)
+    for (uint e = 0u; e < 8u; ++e) {
+        uint idx = lane * 8u + e;
+        uint k = idx / 16u;
+        uint n = idx & 15u;
+        half w2 = 0.0h;
+        if (n == 0u)      w2 = (k == 0u) ? 1.45h : ((k == 2u) ? -0.90h : ((k == 4u) ? 0.35h : 0.0h));
+        else if (n == 1u) w2 = (k == 1u) ? 1.35h : ((k == 2u) ? -1.40h : ((k == 5u) ? 0.30h : 0.0h));
+        else if (n == 2u) w2 = (k == 2u) ? 1.40h : ((k == 0u) ? -0.45h : 0.0h);
+        else if (n == 3u) w2 = (k == 3u) ? -1.10h : ((k == 1u) ? 0.50h : 0.0h);
+        W_mem[idx] = w2;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    mm_op.run(tA, tW, tC);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    w_narrow     = nrrSigmoid(float(C_mem[row_off + 0u]));
+    w_wide       = nrrSigmoid(float(C_mem[row_off + 1u]));
+    detail_sharp = nrrSigmoid(float(C_mem[row_off + 2u]));
+    clamp_k      = mix(1.25f, 2.85f, nrrSigmoid(float(C_mem[row_off + 3u])));
+#else
+    float h0 = max(0.0f, 2.4f * std_luma + 1.3f * delta_c - 1.4f * max_dn - 1.2f * max_dd - 0.15f);
+    float h1 = max(0.0f, 1.8f * std_luma + 0.6f * rough_c - 2.2f * max_dn - 2.0f * max_dd - (is_spec_or_sky ? 3.0f : 0.0f));
+    float h2 = max(0.0f, 2.5f * max_dn + 2.2f * max_dd + (is_spec_or_sky ? 2.0f : 0.0f));
+    float h3 = max(0.0f, 2.1f * delta_c - 0.8f * std_luma + 0.4f * uniforms.gaze_fovea.w);
+    w_narrow     = nrrSigmoid(1.45f * h0 - 0.90f * h2);
+    w_wide       = nrrSigmoid(1.35f * h1 - 1.40f * h2);
+    detail_sharp = nrrSigmoid(1.40f * h2 - 0.45f * h0);
+    clamp_k      = mix(1.25f, 2.85f, nrrSigmoid(-1.10f * h3 + 0.50f * h1));
+#endif
+
+    // Multiscale joint-bilateral irradiance reconstruction (strided 5x5 + 3x3)
+    float3 accum_irr = irr_c;
+    float w_total = 1.0f;
+    float3 mean_irr = exp(mean_log) - 1.0f;
+    float3 sigma_irr = max(abs(exp(mean_log + sqrt(var_log)) - 1.0f - mean_irr), float3(0.03f));
+
+    if (!is_spec_or_sky) {
+        float blend_strength = clamp(0.45f * w_narrow + 0.45f * w_wide - 0.35f * detail_sharp, 0.05f, 0.85f);
+        float inv_sigma_l = 1.0f / max(0.08f, std_luma * 1.6f + 0.05f);
+        float l_c = luminance3(irr_c);
+
+        // Pass A: Narrow 3x3 + Wide stride-2 cross taps
+        for (int ky = -2; ky <= 2; ++ky) {
+            for (int kx = -2; kx <= 2; ++kx) {
+                if (kx == 0 && ky == 0) continue;
+                bool is_narrow = (abs(kx) <= 1 && abs(ky) <= 1);
+                bool is_wide_tap = ((abs(kx) == 2 || abs(ky) == 2) && ((kx & 1) == 0 && (ky & 1) == 0));
+                if (!is_narrow && !is_wide_tap) continue;
+
+                uint2 nc = uint2(uint(clamp(int(sx) + kx, 0, int(w) - 1)),
+                                 uint(clamp(int(sy) + ky, 0, int(h) - 1)));
+                GPUGBufferPixel g_q = gbuffer_curr[nc.y * w + nc.x];
+                uint fq = g_q.meta.x;
+                if ((fq & GPU_GBUF_FLAG_HIT) == 0u ||
+                    (fq & GPU_GBUF_FLAG_PURE_EMISSIVE) != 0u ||
+                    (fq & GPU_GBUF_FLAG_DIELECTRIC) != 0u) {
+                    continue;
+                }
+                float3 N_q = safeNormalize(g_q.normal_shininess.xyz, N_c);
+                float ndot = max(0.0f, dot(N_c, N_q));
+                float wn = pow(ndot, 24.0f);
+                if (wn < 0.02f) continue;
+
+                float dist_q = max(0.0f, g_q.pos_dist.w);
+                float dd = abs(dist_c - dist_q) / (0.04f * dist_c + 0.025f);
+                float wd = exp(-dd * dd);
+
+                float3 c_q = src_tex.read(nc).xyz;
+                if (!all(isfinite(c_q))) continue;
+                float rq = clamp(g_q.geo_norm_refl.w, 0.0f, 1.0f);
+                float3 alb_q = max(g_q.kd_rough.xyz * (1.0f - rq) + g_q.ks_ior.xyz * rq, float3(0.04f));
+                float3 irr_q = clamp(c_q / alb_q, float3(0.0f), float3(64.0f));
+                float dl = abs(luminance3(irr_q) - l_c) * inv_sigma_l;
+                float wl = exp(-0.35f * dl * dl);
+
+                float wk = (is_narrow ? 1.0f : (0.65f * w_wide)) * wn * wd * wl * blend_strength;
+                accum_irr += wk * irr_q;
+                w_total += wk;
+            }
+        }
+        float3 recon_irr = accum_irr / max(w_total, 1e-4f);
+        float3 lo_clamp = max(float3(0.0f), mean_irr - clamp_k * sigma_irr);
+        float3 hi_clamp = mean_irr + clamp_k * sigma_irr;
+        recon_irr = clamp(recon_irr, lo_clamp, hi_clamp);
+
+        float3 remod_col = recon_irr * alb_c;
+        float accum_fade = (uniforms.jitter_scale.w > 0.5f || uniforms.gaze_fovea.w > 0.5f)
+            ? 1.0f
+            : clamp(1.0f - float(uniforms.dims.w) * 0.125f, 0.0f, 1.0f);
+        c_center = mix(c_center, remod_col, accum_fade);
+    }
+
+    if (!all(isfinite(c_center))) c_center = float3(0.0f);
+    if (px < w && py < h) {
+        dst_tex.write(float4(clamp(c_center, float3(0.0f), float3(30.0f)), 1.0f), uint2(px, py));
+    }
 }
 
 // ============================================================================

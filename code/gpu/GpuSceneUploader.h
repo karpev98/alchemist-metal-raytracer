@@ -5,9 +5,11 @@
 #include "Renderer.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 struct GPUMeshUploadRange {
@@ -22,6 +24,10 @@ struct GPUMeshInstanceDesc {
     uint32_t mesh_idx = 0;
     uint32_t gpu_obj_idx = 0;
     uint32_t rt_mask = GPU_RT_MASK_OPAQUE_CAUSTIC;
+    uint32_t is_analytic_bbox = 0; // 0 = triangle mesh, 1 = sphere, 2 = box, 3 = quad
+    uint32_t ift_offset = 0;       // 0 = sphere, 1 = box, 2 = quad
+    uint32_t base_rt_mask = GPU_RT_MASK_OPAQUE_CAUSTIC;
+    glm::mat4 base_local_transform{1.0f};
     glm::mat4 transform{1.0f};
 };
 
@@ -29,6 +35,7 @@ struct GPUSceneData {
     std::vector<GPUObject> objects;
     std::vector<uint32_t> analytic_object_indices; // [0..num_analytic_bounded-1] then [..+num_analytic_infinite]
     std::vector<uint32_t> analytic_glass_indices;
+    std::vector<uint32_t> analytic_emitter_indices;
 
     // Native Metal RT geometry + instance staging
     std::vector<GPUVertex> vertices;
@@ -56,6 +63,7 @@ struct GPUSceneData {
 
     uint32_t num_analytic_bounded = 0;
     uint32_t num_analytic_infinite = 0;
+    uint32_t analytic_inst_start = 0;
     bool has_mesh_glass = false;
     bool has_any_volumes = false;
     glm::vec3 vol_union_bmin{1e30f};
@@ -378,6 +386,7 @@ public:
         }
 
         // 3. Lights + Power-Weighted Vose Alias Table
+        std::unordered_set<uint32_t> emitter_obj_set;
         for (const auto& light : scene.lights) {
             if (!light) continue;
             GPULight gl{};
@@ -387,6 +396,7 @@ public:
                 auto it = out.obj_ptr_to_idx.find(em);
                 if (it != out.obj_ptr_to_idx.end()) {
                     emitter_idx = it->second;
+                    emitter_obj_set.insert(emitter_idx);
                 }
             }
 
@@ -461,6 +471,77 @@ public:
                     out.vol_union_bmax = glm::max(out.vol_union_bmax, bm->bounds.max_pt);
                 }
             }
+        }
+
+        // 4.5 Unified Hardware RT Bounding-Box Instances for all bounded analytic primitives
+        const uint32_t base_mesh_count = static_cast<uint32_t>(out.unique_meshes.size());
+        out.analytic_inst_start = static_cast<uint32_t>(out.mesh_instances.size());
+        for (uint32_t i = 0u; i < out.num_analytic_bounded; ++i) {
+            const uint32_t obj_idx = out.analytic_object_indices[i];
+            const GPUObject& go = out.objects[obj_idx];
+            const GPUMaterial& mat = out.materials[go.meta.z];
+
+            uint32_t rt_mask = GPU_RT_MASK_ANALYTIC_OPAQUE;
+            if (emitter_obj_set.find(obj_idx) != emitter_obj_set.end()) {
+                rt_mask = GPU_RT_MASK_ANALYTIC_EMITTER;
+                out.analytic_emitter_indices.push_back(obj_idx);
+            } else if (mat.tex_ids.z != 0 && mat.tex_ids.w == 0) {
+                rt_mask = GPU_RT_MASK_ANALYTIC_GLASS;
+            }
+
+            uint32_t prim_local_idx = 0u;
+            uint32_t ift_offset = 0u;
+            glm::mat4 local_M(1.0f);
+            bool valid_inst = true;
+
+            if (go.meta.x == GPU_SHAPE_SPHERE) {
+                prim_local_idx = 0u;
+                ift_offset = 0u;
+                const float r = std::max(1e-5f, go.data0.w);
+                local_M = glm::translate(glm::mat4(1.0f), glm::vec3(go.data0)) *
+                          glm::scale(glm::mat4(1.0f), glm::vec3(r));
+            } else if (go.meta.x == GPU_SHAPE_BOX) {
+                prim_local_idx = 1u;
+                ift_offset = 1u;
+                const glm::vec3 c = 0.5f * (glm::vec3(go.data0) + glm::vec3(go.data1));
+                const glm::vec3 h = glm::max(0.5f * (glm::vec3(go.data1) - glm::vec3(go.data0)), glm::vec3(1e-5f));
+                local_M = glm::translate(glm::mat4(1.0f), c) *
+                          glm::scale(glm::mat4(1.0f), h);
+            } else if (go.meta.x == GPU_SHAPE_QUAD) {
+                prim_local_idx = 2u;
+                ift_offset = 2u;
+                const glm::vec3 u_v(go.data1);
+                const glm::vec3 v_v(go.data2);
+                glm::vec3 n_v(go.data3);
+                const float nlen = glm::length(n_v);
+                n_v = (nlen > 1e-6f) ? (n_v / nlen) : glm::vec3(0.0f, 0.0f, 1.0f);
+                local_M = glm::mat4(
+                    glm::vec4(u_v, 0.0f),
+                    glm::vec4(v_v, 0.0f),
+                    glm::vec4(n_v, 0.0f),
+                    glm::vec4(glm::vec3(go.data0), 1.0f)
+                );
+                if (std::abs(glm::determinant(glm::mat3(local_M))) < 1e-10f) {
+                    valid_inst = false;
+                }
+            } else {
+                valid_inst = false;
+            }
+
+            if (!valid_inst) continue;
+
+            GPUMeshInstanceDesc inst{};
+            inst.mesh_idx = base_mesh_count + prim_local_idx;
+            inst.gpu_obj_idx = obj_idx;
+            inst.rt_mask = rt_mask;
+            inst.is_analytic_bbox = prim_local_idx + 1u;
+            inst.ift_offset = ift_offset;
+            inst.base_rt_mask = rt_mask;
+            inst.base_local_transform = local_M;
+            inst.transform = ((go.meta.y != 0u) ? go.transform : glm::mat4(1.0f)) * local_M;
+            out.obj_to_mesh_inst[obj_idx] = static_cast<int32_t>(out.mesh_instances.size());
+            out.mesh_instances.push_back(inst);
+            out.instance_to_obj.push_back(obj_idx);
         }
 
         // 5. Hardware Environment Map & Caustic Map references
