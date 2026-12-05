@@ -1168,6 +1168,18 @@ bool MetalRenderer::initialize(std::string& out_error) {
     @autoreleasepool {
         impl_->device = MTLCreateSystemDefaultDevice();
         if (!impl_->device) {
+            NSArray<id<MTLDevice>>* devs = MTLCopyAllDevices();
+            for (id<MTLDevice> d in devs) {
+                if (!d.isLowPower && !d.isRemovable) {
+                    impl_->device = d;
+                    break;
+                }
+            }
+            if (!impl_->device && devs.count > 0) {
+                impl_->device = devs[0];
+            }
+        }
+        if (!impl_->device) {
             out_error = "No Metal GPU device available.";
             return false;
         }

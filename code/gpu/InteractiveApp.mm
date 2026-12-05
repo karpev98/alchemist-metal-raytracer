@@ -1147,6 +1147,18 @@ Scene buildAndPrepareScene(const std::string& name,
 
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
     if (!device) {
+        NSArray<id<MTLDevice>>* devs = MTLCopyAllDevices();
+        for (id<MTLDevice> d in devs) {
+            if (!d.isLowPower && !d.isRemovable) {
+                device = d;
+                break;
+            }
+        }
+        if (!device && devs.count > 0) {
+            device = devs[0];
+        }
+    }
+    if (!device) {
         std::cerr << "[Fatal] No Metal GPU device available.\n";
         [NSApp terminate:nil];
         return;

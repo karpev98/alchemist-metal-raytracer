@@ -41,7 +41,8 @@ At startup, `MetalRenderer::initialize` probes Apple GPU family capabilities (`A
 
 ```text
 .
-├── CMakeLists.txt           # C++17 build: raytracer, verify_tests, and (on Apple) raytracer_gpu
+├── CMakeLists.txt           # C++17 CMake build: raytracer, verify_tests, and (on Apple) raytracer_gpu
+├── Makefile                 # Standalone Make build (zero CMake dependency)
 ├── README.md
 ├── assets/
 │   ├── env/                 # Equirectangular studio.hdr environment map
@@ -77,13 +78,14 @@ At startup, `MetalRenderer::initialize` probes Apple GPU family capabilities (`A
 ## Build & Automated Verification
 
 ```bash
-# Configure and compile Release targets (raytracer, verify_tests, and raytracer_gpu on macOS)
+# Configure and compile Release targets with CMake (raytracer, verify_tests, and raytracer_gpu on macOS)
 cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j10
 
-# Run the 6 CPU verification suites (BVH equivalence, thread determinism, normal sanity, Beer-Lambert/MeshMedium, Perlin invariance, caustic grid throughput)
-./build/verify_tests
+# Or build directly with GNU Make (no CMake required)
+make -j$(sysctl -n hw.ncpu)
 
-# Run the 9 C++17 GamePhysics collision, CCD, stacking, capsule & wave self-tests
+# Run the 6 CPU verification suites and 9 GamePhysics self-tests (or `make test`)
+./build/verify_tests
 ./build/raytracer_gpu --test-physics
 ```
 
