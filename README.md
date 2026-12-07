@@ -59,6 +59,7 @@ Observed headless benchmarks on **Apple M1 Pro (`Apple7`, `Metal4=ON`, `HW-RT=OF
 ```text
 .
 ├── CMakeLists.txt           # C++17 CMake build: raytracer, verify_tests, and (on Apple) raytracer_gpu
+├── LICENSE                  # MIT License
 ├── Makefile                 # Standalone Make build (zero CMake dependency)
 ├── README.md
 ├── assets/
@@ -200,3 +201,9 @@ Usage: ./build/raytracer_gpu [options]
   --output <path.png>    Output PNG path in headless mode (default: renders/gpu_hero.png)
   -h, --help             Show this help message
 ```
+
+---
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
